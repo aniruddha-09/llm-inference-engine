@@ -3,3 +3,4 @@ safetensors
 tokenizers
 torch
 transformers
+openai

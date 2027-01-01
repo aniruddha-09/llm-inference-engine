@@ -38,6 +38,19 @@ print(f"tokenizer: {len(texts) - len(wrong)} of {len(texts)} texts are the same"
 for t in wrong[:5]: print("   ", ascii(t))
 failed |= bool(wrong)
 
+chats = [
+    [{"role": "user", "content": "Hi"}],
+    [{"role": "system", "content": "Be short.\n"}, {"role": "user", "content": "\n  Hello \n"}, {"role": "assistant", "content": "<think>\nhm\n</think>\n\nHi!"}, {"role": "user", "content": "\u0928\u092e\u0938\u094d\u0924\u0947\n\n"}],
+    [{"role": "user", "content": "one"}, {"role": "user", "content": "two"}, {"role": "assistant", "content": "\n\nthree"}, {"role": "system", "content": "four"}, {"role": "user", "content": ""}],
+]
+for thinking in (False, True):
+    lines = run("tokenize", "--chat", *(["--think"] if thinking else []), input=json.dumps(chats).encode()).decode().split("\n")[:-1]
+    for chat, line in zip(chats, lines, strict=True):
+        want = tokenizer(tokenizer.apply_chat_template(chat, tokenize=False, add_generation_prompt=True, enable_thinking=thinking), add_special_tokens=False).input_ids
+        same = [int(x) for x in line.split()] == want
+        print(f"chat of {len(chat)}, {'with' if thinking else 'without'} thinking: {'the same' if same else 'DIFFERENT'}")
+        failed |= not same
+
 model = AutoModelForCausalLM.from_pretrained(a.model, dtype=torch.float32, attn_implementation="eager").eval()
 for prompt in PROMPTS:
     ids = tokenizer(prompt, add_special_tokens=False, return_tensors="pt").input_ids
