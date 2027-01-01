@@ -29,7 +29,7 @@ class CpuModel : public Model {
   std::vector<float> norm_;
   Matrix embeddings_, output_;  // output_ is empty if the embeddings are used again
   std::vector<Layer> layers_;
-  std::vector<float> frequencies_;
+  std::vector<float> turns_;  // for every position
 };
 
 }  // namespace engine

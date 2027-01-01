@@ -1,5 +1,6 @@
 #include "model.h"
 
+#include <cmath>
 #include <filesystem>
 #include <stdexcept>
 
@@ -65,6 +66,28 @@ Config Config::load(const std::string& dir) {
     }
   }
   return c;
+}
+
+ModelFile::ModelFile(const std::string& dir)
+    : file_(!std::filesystem::exists(dir + "/model.safetensors") && std::filesystem::exists(dir + "/model.safetensors.index.json")
+                ? throw std::runtime_error(dir + ": models in several files are not supported yet") : dir + "/model.safetensors") {}
+
+std::vector<float> ModelFile::load(const std::string& name, const std::vector<size_t>& shape) const {
+  return file_.get(name, std::vector<int64_t>(shape.begin(), shape.end())).to_float();
+}
+
+std::vector<float> rope_turns(const Config& c) {
+  const size_t half = c.head_dim / 2;
+  std::vector<float> out(c.max_positions * c.head_dim);
+  for (size_t i = 0; i < half; ++i) {
+    const float frequency = static_cast<float>(std::pow(c.rope_theta, -static_cast<double>(2 * i) / static_cast<double>(c.head_dim)));
+    for (size_t p = 0; p < c.max_positions; ++p) {
+      const float angle = static_cast<float>(p) * frequency;
+      out[p * c.head_dim + i] = std::cos(angle);
+      out[p * c.head_dim + half + i] = std::sin(angle);
+    }
+  }
+  return out;
 }
 
 size_t Model::prepare(std::span<const Part> parts) const {

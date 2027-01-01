@@ -35,26 +35,21 @@ struct CpuMemory : BlockMemory {
 
 CpuModel::CpuModel(const std::string& dir, Format format, ThreadPool& pool) : Model(Config::load(dir)), pool_(pool) {
   const Config& c = config();
-  if (!std::filesystem::exists(dir + "/model.safetensors") && std::filesystem::exists(dir + "/model.safetensors.index.json"))
-    throw std::runtime_error(dir + ": models in several files are not supported yet");
-  const SafeTensors file(dir + "/model.safetensors");
-  const auto load = [&](const std::string& name, const std::vector<size_t>& shape) {
-    return file.get(name, std::vector<int64_t>(shape.begin(), shape.end())).to_float();
-  };
-  const auto matrix = [&](const std::string& name, size_t rows, size_t cols, Format f) { return Matrix(load(name, {rows, cols}), rows, cols, f, pool); };
+  const ModelFile file(dir);
+  const auto matrix = [&](const std::string& name, size_t rows, size_t cols, Format f) { return Matrix(file.load(name, {rows, cols}), rows, cols, f, pool); };
   const size_t q = c.heads * c.head_dim, kv = c.kv_heads * c.head_dim;
   // Every token goes through these twice, so they keep 8 bits when the rest has 4.
   const Format ends = format == Format::kQ4 ? Format::kQ8 : format;
   embeddings_ = matrix("model.embed_tokens.weight", c.vocab, c.hidden, ends);
-  norm_ = load("model.norm.weight", {c.hidden});
+  norm_ = file.load("model.norm.weight", {c.hidden});
   if (!c.tied_embeddings) output_ = matrix("lm_head.weight", c.vocab, c.hidden, ends);
   for (size_t i = 0; i < c.layers; ++i) {
     const std::string p = "model.layers." + std::to_string(i) + ".", a = p + "self_attn.", m = p + "mlp.";
     layers_.push_back({
-        .attention_norm = load(p + "input_layernorm.weight", {c.hidden}),
-        .q_norm = load(a + "q_norm.weight", {c.head_dim}),
-        .k_norm = load(a + "k_norm.weight", {c.head_dim}),
-        .mlp_norm = load(p + "post_attention_layernorm.weight", {c.hidden}),
+        .attention_norm = file.load(p + "input_layernorm.weight", {c.hidden}),
+        .q_norm = file.load(a + "q_norm.weight", {c.head_dim}),
+        .k_norm = file.load(a + "k_norm.weight", {c.head_dim}),
+        .mlp_norm = file.load(p + "post_attention_layernorm.weight", {c.hidden}),
         .q = matrix(a + "q_proj.weight", q, c.hidden, format),
         .k = matrix(a + "k_proj.weight", kv, c.hidden, format),
         .v = matrix(a + "v_proj.weight", kv, c.hidden, format),
@@ -64,8 +59,7 @@ CpuModel::CpuModel(const std::string& dir, Format format, ThreadPool& pool) : Mo
         .down = matrix(m + "down_proj.weight", c.hidden, c.intermediate, format),
     });
   }
-  for (size_t i = 0; i < c.head_dim; i += 2)
-    frequencies_.push_back(static_cast<float>(std::pow(c.rope_theta, -static_cast<double>(i) / static_cast<double>(c.head_dim))));
+  turns_ = rope_turns(c);
 }
 
 size_t CpuModel::block_bytes() const { return 2 * config().layers * config().kv_heads * config().head_dim * BlockPool::kTokens * sizeof(float); }
@@ -172,16 +166,11 @@ std::vector<float> CpuModel::forward(std::span<const Part> parts) const {
   const Config& c = config();
   const size_t count = prepare(parts);
   std::vector<float> x(count * c.hidden), turns(count * c.head_dim);
-  const size_t half = c.head_dim / 2;
   size_t t = 0;
   for (const Part& p : parts)
     for (size_t j = 0; j < p.ids.size(); ++j, ++t) {
       embeddings_.copy_row(size_t(p.ids[j]), &x[t * c.hidden]);
-      for (size_t i = 0; i < half; ++i) {
-        const float angle = static_cast<float>(p.cache->size() + j) * frequencies_[i];
-        turns[t * c.head_dim + i] = std::cos(angle);
-        turns[t * c.head_dim + half + i] = std::sin(angle);
-      }
+      std::copy_n(&turns_[(p.cache->size() + j) * c.head_dim], c.head_dim, &turns[t * c.head_dim]);
     }
   for (size_t i = 0; i < c.layers; ++i) {
     attention(i, x, count, parts, turns);

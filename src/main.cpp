@@ -19,6 +19,9 @@
 #include "mapped_file.h"
 #include "http.h"
 #include "cpu_model.h"
+#ifdef ENGINE_CUDA
+#include "cuda.h"
+#endif
 #include "model.h"
 #include "scheduler.h"
 #include "text_stream.h"
@@ -62,6 +65,7 @@ constexpr const char* kHelp =
 For every command that uses the model:
       --weights <format>    f32, q8 or q4 (default q8)
       --threads <n>         Default: one for each processor
+      --gpu                 Use the graphics card. Needs a build with -DENGINE_CUDA=ON
 )";
 
 struct Options {
@@ -80,7 +84,7 @@ Options read_options(int argc, char** argv) {
   for (int i = 2; i < argc; ++i) {
     const std::string arg = argv[i];
     const auto one_of = [&](std::initializer_list<const char*> l) { return std::any_of(l.begin(), l.end(), [&](const char* s) { return arg == s; }); };
-    if (one_of({"--think", "--raw", "--no-cache", "--chat", "--no-sharing"})) out.values[arg.substr(2)] = "";
+    if (one_of({"--think", "--raw", "--no-cache", "--chat", "--no-sharing", "--gpu"})) out.values[arg.substr(2)] = "";
     else if (!one_of({"--model", "--prompt", "--system", "--max-tokens", "--ids", "--out", "--file", "--tokens", "--weights", "--threads", "--host", "--port", "--context", "--together", "--cache-mb", "--guesses", "--queue", "--name"})) throw std::invalid_argument("unknown option " + arg);
     else if (++i >= argc) throw std::invalid_argument(arg + " needs a value");
     else out.values[arg.substr(2)] = argv[i];
@@ -99,7 +103,15 @@ int whole_number(const std::string& text) {
 struct Engine {
   ThreadPool pool;
   std::unique_ptr<Model> model;
-  explicit Engine(const Options& o) : pool(threads(o)), model(std::make_unique<CpuModel>(o.need("model"), format(o), pool)) {}
+  explicit Engine(const Options& o) : pool(threads(o)), model(load(o, pool)) {}
+  static std::unique_ptr<Model> load(const Options& o, ThreadPool& pool) {
+#ifdef ENGINE_CUDA
+    if (o.has("gpu")) return cuda_model(o.need("model"), format(o), pool);
+#else
+    if (o.has("gpu")) throw std::invalid_argument("this program was built without -DENGINE_CUDA=ON, so it cannot use a graphics card");
+#endif
+    return std::make_unique<CpuModel>(o.need("model"), format(o), pool);
+  }
   static size_t threads(const Options& o) { return o.has("threads") ? size_t(whole_number(o.get("threads", ""))) : std::max(1u, std::thread::hardware_concurrency()); }
   static Format format(const Options& o) {
     const std::string name = o.get("weights", "q8");

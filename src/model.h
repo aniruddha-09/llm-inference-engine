@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "cache.h"
+#include "safetensors.h"
 #include "sampler.h"
 
 namespace engine {
@@ -24,6 +25,19 @@ struct Config {
   static Config load(const std::string& dir);
 };
 
+// The weights of a model, as they were published.
+class ModelFile {
+ public:
+  explicit ModelFile(const std::string& dir);
+  std::vector<float> load(const std::string& name, const std::vector<size_t>& shape) const;
+
+ private:
+  SafeTensors file_;
+};
+
+// The cosines, then the sines, of the angles by which each position turns a head. One row for each position.
+std::vector<float> rope_turns(const Config& config);
+
 // Qwen3, wherever it runs. The model itself never changes, so one can serve many caches.
 class Model {
  public:
@@ -35,6 +49,10 @@ class Model {
   // Memory for keys and values, where this model can reach it.
   virtual std::unique_ptr<BlockMemory> new_memory(size_t blocks) const = 0;
   virtual size_t block_bytes() const = 0;
+
+  // How many tokens of prompts to read in one step: if nobody waits for a next word, and if somebody does.
+  struct Pace { size_t alone = 128, beside = 32; };
+  virtual Pace pace() const { return {}; }
 
   // Reads the next tokens of several texts at once, each with its own cache, and adds them to
   // it. Weights come from memory once for all of them, which is what makes this faster than one

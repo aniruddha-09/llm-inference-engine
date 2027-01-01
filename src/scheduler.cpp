@@ -188,13 +188,13 @@ void Scheduler::step() {
 
   // Reading a prompt makes the step longer for those who are writing, so then it goes in smaller
   // pieces. New requests share them evenly, so a short prompt is not stuck behind a long one.
-  constexpr size_t kAlone = 128, kBeside = 32;
+  const Model::Pace pace = model_.pace();
   std::vector<Running*> reading, writing;
   for (const auto& r : running_) {
     if (r->unread() == 1) { writing.push_back(r.get()); guess(*r); }
     else if (!same_ahead(*r)) reading.push_back(r.get());
   }
-  const size_t piece = std::max<size_t>(1, (writing.empty() ? kAlone : kBeside) / std::max<size_t>(1, reading.size()));
+  const size_t piece = std::max<size_t>(1, (writing.empty() ? pace.alone : pace.beside) / std::max<size_t>(1, reading.size()));
   std::vector<Model::Part> parts;
   std::vector<Running*> choosing;
   for (const auto& list : {writing, reading})
