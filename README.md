@@ -7,8 +7,8 @@ The goal is a server that answers many users at once on one small GPU. It is bui
 | Stage | What | State |
 |---|---|---|
 | 1 | Weights, tokenizer and a correct forward pass | Done |
-| 2 | KV cache, so that old tokens are not computed again | Next |
-| 3 | SIMD, threads, 8-bit and 4-bit weights | |
+| 2 | KV cache, so that old tokens are not computed again | Done |
+| 3 | SIMD, threads, 8-bit and 4-bit weights | Next |
 | 4 | Streaming server with an OpenAI-style API | |
 | 5 | Continuous batching | |
 | 6 | Paged cache memory, shared prompts, eviction | |
@@ -23,11 +23,21 @@ Checked against Hugging Face transformers with the real model, both in 32-bit fl
 |---|---|
 | Tokenizer | the same ids for 5,005 of 5,005 texts, most of them random Unicode from many scripts |
 | Scores | largest difference 0.0001, where scores reach 36. The best token is the same at every position |
-| Generated text | the same, over 12 tokens |
+| Generated text | the same for 4 prompts (English, code, Hindi and chat), up to 64 tokens each |
+
+The tests also cut one text into pieces in different ways. With the cache, the scores are the same to the last bit.
 
 ## How fast is it?
 
-Slow, and on purpose: 0.74 tokens per second on one core of a 2.1 GHz Xeon, for a 30-token answer. This version works through the whole text again for every new token, on one thread. It is the plain version that faster ones have to agree with.
+On one core of a 2.1 GHz Xeon, in 32-bit floats:
+
+| | Tokens per second |
+|---|---|
+| Whole text again for every token (`--no-cache`), 30-token answer | 0.69 |
+| With the cache, 30-token answer | 4.45 |
+| With the cache, 195-token answer | 4.29 |
+
+Both ways write the same answer. Without the cache every token takes longer than the one before, with it the time hardly grows. The cache costs 0.23 MB for each token of text. Threads and smaller weights come in stage 3.
 
 ## Run it
 
@@ -63,3 +73,4 @@ pip install -r tools/requirements.txt && python3 tools/compare.py --model models
 2. `safetensors.cpp` maps the model file into memory and checks every offset before it is used.
 3. `model.cpp` looks up a vector for each token and sends it through 28 layers. In each one, attention lets tokens look at the ones before them, and a feed-forward part works on each token alone.
 4. The last vector is compared with every token in the vocabulary. The best one is the next token, and it starts again.
+5. `cache.cpp` keeps the keys and values that attention made for every token, so only the new token goes through the layers.
