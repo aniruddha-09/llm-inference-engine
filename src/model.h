@@ -6,6 +6,7 @@
 
 #include "cache.h"
 #include "matrix.h"
+#include "sampler.h"
 #include "thread_pool.h"
 
 namespace engine {
@@ -17,6 +18,7 @@ struct Config {
   double rope_theta = 0;
   bool tied_embeddings = false;
   std::vector<int32_t> stop_ids;
+  Sampling sampling;  // what the makers of the model recommend
 
   // Reads config.json, and generation_config.json if there is one. Throws on
   // anything this engine would silently compute wrongly.

@@ -60,7 +60,14 @@ Config Config::load(const std::string& dir) {
   read_stop_ids(json, c.stop_ids);
   if (const std::string path = dir + "/generation_config.json"; std::filesystem::exists(path)) {
     const MappedFile more(path);
-    read_stop_ids(Json::parse(more.text()), c.stop_ids);
+    const Json defaults = Json::parse(more.text());
+    read_stop_ids(defaults, c.stop_ids);
+    if (const Json* v = defaults.find("do_sample"); v && v->boolean()) {
+      c.sampling.temperature = 1;
+      if (const Json* t = defaults.find("temperature")) c.sampling.temperature = static_cast<float>(t->number());
+      if (const Json* p = defaults.find("top_p")) c.sampling.top_p = static_cast<float>(p->number());
+      if (const Json* k = defaults.find("top_k")) c.sampling.top_k = static_cast<int32_t>(k->integer());
+    }
   }
   return c;
 }
