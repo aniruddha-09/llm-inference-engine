@@ -5,6 +5,8 @@
 #include <vector>
 
 #include "cache.h"
+#include "matrix.h"
+#include "thread_pool.h"
 
 namespace engine {
 
@@ -21,11 +23,13 @@ struct Config {
   static Config load(const std::string& dir);
 };
 
-// Qwen3, in 32-bit floats. The model itself never changes, so one can serve many caches.
+// Qwen3. The model itself never changes, so one can serve many caches.
 class Model {
  public:
-  explicit Model(const std::string& dir);
+  // The pool must live longer than the model.
+  Model(const std::string& dir, Format format, ThreadPool& pool);
   const Config& config() const { return config_; }
+  size_t bytes() const;  // of all weights
 
   // Reads tokens that follow the ones in the cache, and adds them to it. Returns the scores
   // for the token after the last one, one for each token of the vocabulary.
@@ -36,16 +40,17 @@ class Model {
 
  private:
   struct Layer {
-    std::vector<float> attention_norm, q, k, v, o, q_norm, k_norm;
-    std::vector<float> mlp_norm, gate, up, down;
+    std::vector<float> attention_norm, q_norm, k_norm, mlp_norm;
+    Matrix q, k, v, o, gate, up, down;
   };
   std::vector<float> hidden_states(std::span<const int32_t> ids, Cache& cache) const;
-  void attention(size_t index, std::vector<float>& x, size_t count, Cache& cache) const;
+  void attention(size_t index, std::vector<float>& x, size_t count, Cache& cache, std::span<const float> turns) const;
   void feed_forward(const Layer& layer, std::vector<float>& x, size_t count) const;
-  void rotate(std::span<float> head, size_t position) const;
 
   Config config_;
-  std::vector<float> embeddings_, norm_, output_;  // output_ is empty if the embeddings are used again
+  ThreadPool& pool_;
+  std::vector<float> norm_;
+  Matrix embeddings_, output_;  // output_ is empty if the embeddings are used again
   std::vector<Layer> layers_;
   std::vector<float> frequencies_;
 };

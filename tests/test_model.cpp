@@ -10,6 +10,8 @@ using namespace engine;
 
 namespace {
 
+ThreadPool pool(3);
+
 std::vector<float> read(const Model& model, const std::vector<int32_t>& ids) {
   Cache cache(model.config(), ids.size());
   return model.all_logits(ids, cache);
@@ -17,15 +19,7 @@ std::vector<float> read(const Model& model, const std::vector<int32_t>& ids) {
 
 }  // namespace
 
-TEST("ops: dot, matmul, softmax") {
-  std::vector<float> a(37), b(37);
-  float want = 0;
-  for (size_t i = 0; i < a.size(); ++i) { a[i] = float(i); b[i] = 2; want += float(i) * 2; }
-  CHECK(dot(a.data(), b.data(), a.size()) == want);
-  const float w[] = {1, 2, 3, 4, 5, 6}, x[] = {1, 0, 1, 0, 1, 0};
-  float out[4];
-  matmul(w, 2, 3, x, 2, out);
-  CHECK(out[0] == 4 && out[1] == 10 && out[2] == 2 && out[3] == 5);
+TEST("ops: softmax") {
   std::vector<float> p = {1000, 1000, -1000};
   softmax(p);
   CHECK(p[0] == 0.5f && p[1] == 0.5f && p[2] == 0);
@@ -35,7 +29,7 @@ TEST("ops: dot, matmul, softmax") {
 TEST("model: the same scores as the reference") {
   for (const char* name : {"/tiny", "/tiny-untied"}) {
     const std::string dir = std::string(TEST_DATA) + name;
-    const Model model(dir);
+    const Model model(dir, Format::kF32, pool);
     const MappedFile file(dir + "/expected.json");
     const Json expected = Json::parse(file.text());
     std::vector<int32_t> ids;
@@ -54,7 +48,7 @@ TEST("model: the same scores as the reference") {
 }
 
 TEST("model: a later token changes nothing before it") {
-  const Model model(TEST_DATA "/tiny");
+  const Model model(TEST_DATA "/tiny", Format::kF32, pool);
   const std::vector<float> a = read(model, {1, 2, 3, 4}), b = read(model, {1, 2, 3, 9});
   const auto three = std::ptrdiff_t(3 * model.config().vocab);
   CHECK(std::equal(a.begin(), a.begin() + three, b.begin()));
@@ -62,23 +56,25 @@ TEST("model: a later token changes nothing before it") {
 }
 
 TEST("cache: the same scores, however the text is cut up") {
-  const Model model(TEST_DATA "/tiny");
-  const std::vector<int32_t> ids = {5, 300, 17, 17, 42, 9, 128, 77, 5, 5, 201, 3};
-  const std::vector<float> whole = read(model, ids);
-  for (const std::vector<size_t>& cuts : std::vector<std::vector<size_t>>{{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}, {7, 5}, {1, 11}, {4, 1, 1, 6}}) {
-    Cache cache(model.config(), 20);
-    std::vector<float> got;
-    for (const size_t n : cuts) {
-      const std::vector<float> part = model.all_logits(std::span(ids).subspan(cache.size(), n), cache);
-      got.insert(got.end(), part.begin(), part.end());
+  for (const Format format : {Format::kF32, Format::kQ8, Format::kQ4}) {
+    const Model model(TEST_DATA "/tiny", format, pool);
+    const std::vector<int32_t> ids = {5, 300, 17, 17, 42, 9, 128, 77, 5, 5, 201, 3};
+    const std::vector<float> whole = read(model, ids);
+    for (const std::vector<size_t>& cuts : std::vector<std::vector<size_t>>{{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}, {7, 5}, {1, 11}, {4, 1, 1, 6}}) {
+      Cache cache(model.config(), 20);
+      std::vector<float> got;
+      for (const size_t n : cuts) {
+        const std::vector<float> part = model.all_logits(std::span(ids).subspan(cache.size(), n), cache);
+        got.insert(got.end(), part.begin(), part.end());
+      }
+      CHECK(cache.size() == ids.size());
+      CHECK(got == whole);  // to the last bit
     }
-    CHECK(cache.size() == ids.size());
-    CHECK(got == whole);  // to the last bit
   }
 }
 
 TEST("cache: what was forgotten leaves no trace") {
-  const Model model(TEST_DATA "/tiny");
+  const Model model(TEST_DATA "/tiny", Format::kF32, pool);
   Cache cache(model.config(), 8);
   (void)model.all_logits(std::vector<int32_t>{1, 2, 3, 50, 60, 70}, cache);
   cache.truncate(3);
@@ -88,7 +84,7 @@ TEST("cache: what was forgotten leaves no trace") {
 }
 
 TEST("cache: two texts do not touch each other") {
-  const Model model(TEST_DATA "/tiny");
+  const Model model(TEST_DATA "/tiny", Format::kF32, pool);
   Cache a(model.config(), 4), b(model.config(), 6);
   std::vector<float> from_a, from_b;
   for (const int32_t id : {1, 2, 3, 4}) {
@@ -101,7 +97,7 @@ TEST("cache: two texts do not touch each other") {
 }
 
 TEST("model: impossible input is refused, and the cache stays as it was") {
-  const Model model(TEST_DATA "/tiny");
+  const Model model(TEST_DATA "/tiny", Format::kF32, pool);
   Cache cache(model.config(), 4);
   (void)model.next_logits(std::vector<int32_t>{1, 2}, cache);
   for (const std::vector<int32_t>& bad : std::vector<std::vector<int32_t>>{{}, {-1}, {3, int32_t(model.config().vocab)}, {1, 2, 3}}) CHECK_THROWS(model.next_logits(bad, cache));
@@ -113,4 +109,25 @@ TEST("model: impossible input is refused, and the cache stays as it was") {
   other.layers = 1;
   Cache wrong(other, 4);
   CHECK_THROWS(model.next_logits(std::vector<int32_t>{1}, wrong));
+}
+
+TEST("model: the number of threads changes nothing") {
+  const std::vector<int32_t> ids = {5, 300, 17, 17, 42, 9, 128, 77};
+  ThreadPool one(1), many(7);
+  for (const Format format : {Format::kF32, Format::kQ8, Format::kQ4}) CHECK(read(Model(TEST_DATA "/tiny", format, one), ids) == read(Model(TEST_DATA "/tiny", format, many), ids));
+}
+
+TEST("model: smaller weights stay close") {
+  const std::vector<int32_t> ids = {5, 300, 17, 17, 42, 9, 128, 77};
+  const Model full(TEST_DATA "/tiny", Format::kF32, pool), q8(TEST_DATA "/tiny", Format::kQ8, pool), q4(TEST_DATA "/tiny", Format::kQ4, pool);
+  const auto off = [&](const Model& m) {
+    const std::vector<float> a = read(full, ids), b = read(m, ids);
+    double wrong = 0, all = 0;
+    for (size_t i = 0; i < a.size(); ++i) { wrong += (a[i] - b[i]) * (a[i] - b[i]); all += a[i] * a[i]; }
+    return std::sqrt(wrong / all);
+  };
+  // Random weights make errors grow much more than trained ones. tools/quality.py measures a real model.
+  CHECK(off(q8) > 0 && off(q8) < 0.06);
+  CHECK(off(q4) > off(q8) && off(q4) < 0.6);
+  CHECK(q8.bytes() < full.bytes() && q4.bytes() < q8.bytes());
 }

@@ -9,20 +9,24 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-option(ENGINE_NATIVE "Use every instruction set of this machine" ON)
-option(ENGINE_SANITIZE "Build with address and undefined behaviour sanitizers" OFF)
+set(ENGINE_ARCH "native" CACHE STRING "Processor to build for, as in -march. native is this machine, x86-64 uses no AVX2")
+set(ENGINE_SANITIZE "" CACHE STRING "address,undefined or thread")
 
 add_library(engine STATIC
-  src/cache.cpp src/json.cpp src/mapped_file.cpp src/model.cpp src/ops.cpp
-  src/safetensors.cpp src/tokenizer.cpp src/unicode.cpp)
+  src/cache.cpp src/json.cpp src/kernels.cpp src/mapped_file.cpp src/matrix.cpp src/model.cpp
+  src/ops.cpp src/safetensors.cpp src/thread_pool.cpp src/tokenizer.cpp src/unicode.cpp)
+find_package(Threads REQUIRED)
+# Without this the compiler keeps loops with a limit in them narrow, in case somebody watches for floating point traps.
+set_source_files_properties(src/kernels.cpp PROPERTIES COMPILE_OPTIONS "-fno-trapping-math;-fno-math-errno")
+target_link_libraries(engine PUBLIC Threads::Threads)
 target_include_directories(engine PUBLIC src)
 target_compile_options(engine PUBLIC -Wall -Wextra -Wshadow -Wconversion -Wno-sign-conversion)
-if(ENGINE_NATIVE)
-  target_compile_options(engine PUBLIC -march=native)
+if(ENGINE_ARCH)
+  target_compile_options(engine PUBLIC -march=${ENGINE_ARCH})
 endif()
 if(ENGINE_SANITIZE)
-  target_compile_options(engine PUBLIC -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
-  target_link_options(engine PUBLIC -fsanitize=address,undefined)
+  target_compile_options(engine PUBLIC -fsanitize=${ENGINE_SANITIZE} -fno-sanitize-recover=all -fno-omit-frame-pointer)
+  target_link_options(engine PUBLIC -fsanitize=${ENGINE_SANITIZE})
 endif()
 
 add_executable(llm-engine src/main.cpp)
@@ -30,7 +34,7 @@ target_link_libraries(llm-engine PRIVATE engine)
 
 enable_testing()
 add_executable(engine_tests
-  tests/main.cpp tests/test_json.cpp tests/test_safetensors.cpp
+  tests/main.cpp tests/test_json.cpp tests/test_matrix.cpp tests/test_safetensors.cpp
   tests/test_tokenizer.cpp tests/test_model.cpp)
 target_link_libraries(engine_tests PRIVATE engine)
 target_compile_definitions(engine_tests PRIVATE TEST_DATA="${CMAKE_SOURCE_DIR}/tests/data")
