@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <memory>
 
 #include "json.h"
 #include "mapped_file.h"
@@ -94,6 +95,38 @@ TEST("cache: two texts do not touch each other") {
   Cache c(model.config(), 4), d(model.config(), 4);
   CHECK(from_a == model.next_logits(std::vector<int32_t>{1, 2, 3, 4}, c));
   CHECK(from_b == model.next_logits(std::vector<int32_t>{101, 102, 103, 104}, d));
+}
+
+TEST("model: texts that are read together do not change each other") {
+  for (const Format format : {Format::kF32, Format::kQ8, Format::kQ4}) {
+    const Model model(TEST_DATA "/tiny", format, pool);
+    const std::vector<std::vector<int32_t>> texts = {{5, 300, 17, 17, 42}, {9}, {128, 77, 5, 5, 201, 3, 8, 8}, {1, 2}};
+    std::vector<std::unique_ptr<Cache>> caches;
+    std::vector<std::vector<float>> got(texts.size());
+    for (size_t i = 0; i < texts.size(); ++i) caches.push_back(std::make_unique<Cache>(model.config(), 10 + i));
+    for (size_t step = 0; step < 8; ++step) {  // each goes at its own speed
+      std::vector<Model::Part> parts;
+      std::vector<size_t> who;
+      for (size_t i = 0; i < texts.size(); ++i) {
+        const size_t at = caches[i]->size(), n = std::min(i % 3 + 1, texts[i].size() - at);
+        if (n == 0) continue;
+        const bool last = at + n == texts[i].size();
+        parts.push_back({std::span(texts[i]).subspan(at, n), caches[i].get(), last});
+        if (last) who.push_back(i);
+      }
+      if (parts.empty()) break;
+      const std::vector<float> rows = model.forward(parts);
+      const size_t vocab = model.config().vocab;
+      CHECK(rows.size() == who.size() * vocab);
+      for (size_t r = 0; r < who.size(); ++r) got[who[r]].assign(rows.begin() + std::ptrdiff_t(r * vocab), rows.begin() + std::ptrdiff_t((r + 1) * vocab));
+    }
+    for (size_t i = 0; i < texts.size(); ++i) {
+      Cache cache(model.config(), 10);
+      CHECK(got[i] == model.next_logits(texts[i], cache));  // to the last bit
+    }
+    const Model::Part twice[] = {{texts[1], caches[0].get()}, {texts[1], caches[0].get()}};
+    CHECK_THROWS(model.forward(twice));
+  }
 }
 
 TEST("model: impossible input is refused, and the cache stays as it was") {

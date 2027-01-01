@@ -131,10 +131,10 @@ void rotate(std::span<float> head, const float* turns) {
 
 }  // namespace
 
-void Model::attention(size_t index, std::vector<float>& x, size_t count, Cache& cache, std::span<const float> turns) const {
+void Model::attention(size_t index, std::vector<float>& x, size_t count, std::span<const Part> parts, std::span<const float> turns) const {
   const Config& c = config_;
   const Layer& layer = layers_[index];
-  const size_t d = c.head_dim, qn = c.heads * d, kn = c.kv_heads * d, share = c.heads / c.kv_heads, past = cache.size();
+  const size_t d = c.head_dim, qn = c.heads * d, kn = c.kv_heads * d, share = c.heads / c.kv_heads;
   std::vector<float> h = x, q(count * qn), k(count * kn), v(count * kn), joined(count * qn);
   for (size_t t = 0; t < count; ++t) rms_norm({&h[t * c.hidden], c.hidden}, layer.attention_norm, c.norm_eps);
   layer.q.multiply(h.data(), count, q.data(), pool_);
@@ -146,28 +146,34 @@ void Model::attention(size_t index, std::vector<float>& x, size_t count, Cache& 
     rotate({head, d}, &turns[t * d]);
   };
   const float scale = 1.0f / std::sqrt(static_cast<float>(d));
-  // One piece of work is one head of keys and values, with the query heads that look at it.
-  pool_.run(c.kv_heads, [&](size_t from, size_t to) {
-    std::vector<float> scores(past + count);
-    for (size_t g = from; g < to; ++g) {
-      for (size_t t = 0; t < count; ++t) {
-        float* key = &k[t * kn + g * d];
-        prepare(key, t, layer.k_norm);
-        std::copy_n(key, d, cache.keys(index, g, past + t));
-        std::copy_n(&v[t * kn + g * d], d, cache.values(index, g, past + t));
-      }
-      const float *keys = cache.keys(index, g, 0), *values = cache.values(index, g, 0);
-      for (size_t i = g * share; i < (g + 1) * share; ++i)
-        for (size_t t = 0; t < count; ++t) {
-          float *query = &q[t * qn + i * d], *out = &joined[t * qn + i * d];
-          prepare(query, t, layer.q_norm);
-          const size_t seen = past + t + 1;  // itself and everything before it
-          for (size_t s = 0; s < seen; ++s) scores[s] = dot(query, keys + s * d, d) * scale;
-          softmax({scores.data(), seen});
-          for (size_t s = 0; s < seen; ++s)
-            for (size_t j = 0; j < d; ++j) out[j] += scores[s] * values[s * d + j];
-        }
+  // One head of keys and values of one text, with the query heads that look at it.
+  const auto one_head = [&](const Part& part, size_t first, size_t g, std::vector<float>& scores) {
+    Cache& cache = *part.cache;
+    const size_t past = cache.size(), end = first + part.ids.size();
+    for (size_t t = first; t < end; ++t) {
+      float* key = &k[t * kn + g * d];
+      prepare(key, t, layer.k_norm);
+      std::copy_n(key, d, cache.keys(index, g, past + t - first));
+      std::copy_n(&v[t * kn + g * d], d, cache.values(index, g, past + t - first));
     }
+    const float *keys = cache.keys(index, g, 0), *values = cache.values(index, g, 0);
+    for (size_t i = g * share; i < (g + 1) * share; ++i)
+      for (size_t t = first; t < end; ++t) {
+        float *query = &q[t * qn + i * d], *out = &joined[t * qn + i * d];
+        prepare(query, t, layer.q_norm);
+        const size_t seen = past + t - first + 1;  // itself and everything before it
+        scores.resize(seen);
+        for (size_t s = 0; s < seen; ++s) scores[s] = dot(query, keys + s * d, d) * scale;
+        softmax(scores);
+        for (size_t s = 0; s < seen; ++s)
+          for (size_t j = 0; j < d; ++j) out[j] += scores[s] * values[s * d + j];
+      }
+  };
+  std::vector<size_t> starts;
+  for (size_t at = 0; const Part& p : parts) { starts.push_back(at); at += p.ids.size(); }
+  pool_.run(parts.size() * c.kv_heads, [&](size_t from, size_t to) {
+    std::vector<float> scores;
+    for (; from < to; ++from) one_head(parts[from / c.kv_heads], starts[from / c.kv_heads], from % c.kv_heads, scores);
   });
   layer.o.multiply(joined.data(), count, h.data(), pool_);
   for (size_t i = 0; i < x.size(); ++i) x[i] += h[i];
@@ -186,41 +192,62 @@ void Model::feed_forward(const Layer& layer, std::vector<float>& x, size_t count
   for (size_t i = 0; i < x.size(); ++i) x[i] += h[i];
 }
 
-std::vector<float> Model::hidden_states(std::span<const int32_t> ids, Cache& cache) const {
+std::vector<float> Model::hidden_states(std::span<const Part> parts) const {
   const Config& c = config_;
-  if (ids.empty()) throw std::invalid_argument("there are no tokens");
-  if (!cache.fits(c)) throw std::invalid_argument("the cache belongs to another model");
-  if (ids.size() > cache.capacity() - cache.size()) throw std::invalid_argument("the text does not fit into the cache");
-  for (const int32_t id : ids)
-    if (id < 0 || size_t(id) >= c.vocab) throw std::invalid_argument("token " + std::to_string(id) + " is not in the vocabulary");
-  std::vector<float> x(ids.size() * c.hidden), turns(ids.size() * c.head_dim);
+  size_t count = 0;
+  for (size_t i = 0; i < parts.size(); ++i) {  // everything is checked before anything is changed
+    const auto& [ids, cache, wants] = parts[i];
+    if (ids.empty()) throw std::invalid_argument("there are no tokens");
+    if (!cache->fits(c)) throw std::invalid_argument("the cache belongs to another model");
+    if (ids.size() > cache->capacity() - cache->size()) throw std::invalid_argument("the text does not fit into the cache");
+    for (size_t j = 0; j < i; ++j)
+      if (parts[j].cache == cache) throw std::invalid_argument("two texts share a cache");
+    for (const int32_t id : ids)
+      if (id < 0 || size_t(id) >= c.vocab) throw std::invalid_argument("token " + std::to_string(id) + " is not in the vocabulary");
+    count += ids.size();
+  }
+  std::vector<float> x(count * c.hidden), turns(count * c.head_dim);
   const size_t half = c.head_dim / 2;
-  for (size_t t = 0; t < ids.size(); ++t) {
-    embeddings_.copy_row(size_t(ids[t]), &x[t * c.hidden]);
-    for (size_t i = 0; i < half; ++i) {
-      const float angle = static_cast<float>(cache.size() + t) * frequencies_[i];
-      turns[t * c.head_dim + i] = std::cos(angle);
-      turns[t * c.head_dim + half + i] = std::sin(angle);
+  size_t t = 0;
+  for (const Part& p : parts)
+    for (size_t j = 0; j < p.ids.size(); ++j, ++t) {
+      embeddings_.copy_row(size_t(p.ids[j]), &x[t * c.hidden]);
+      for (size_t i = 0; i < half; ++i) {
+        const float angle = static_cast<float>(p.cache->size() + j) * frequencies_[i];
+        turns[t * c.head_dim + i] = std::cos(angle);
+        turns[t * c.head_dim + half + i] = std::sin(angle);
+      }
     }
-  }
   for (size_t i = 0; i < c.layers; ++i) {
-    attention(i, x, ids.size(), cache, turns);
-    feed_forward(layers_[i], x, ids.size());
+    attention(i, x, count, parts, turns);
+    feed_forward(layers_[i], x, count);
   }
-  cache.size_ += ids.size();
-  for (size_t t = 0; t < ids.size(); ++t) rms_norm({&x[t * c.hidden], c.hidden}, norm_, c.norm_eps);
+  for (const Part& p : parts) p.cache->size_ += p.ids.size();
+  for (t = 0; t < count; ++t) rms_norm({&x[t * c.hidden], c.hidden}, norm_, c.norm_eps);
   return x;
 }
 
-std::vector<float> Model::next_logits(std::span<const int32_t> ids, Cache& cache) const {
-  const std::vector<float> x = hidden_states(ids, cache);
-  std::vector<float> out(config_.vocab);
-  (output_.empty() ? embeddings_ : output_).multiply(&x[(ids.size() - 1) * config_.hidden], 1, out.data(), pool_);
+std::vector<float> Model::forward(std::span<const Part> parts) const {
+  std::vector<float> x = hidden_states(parts);
+  const size_t n = config_.hidden;
+  size_t rows = 0, end = 0;
+  for (const Part& p : parts) {  // the last token of each text moves to the front
+    end += p.ids.size();
+    if (p.wants_logits) std::copy_n(&x[(end - 1) * n], n, &x[rows++ * n]);
+  }
+  std::vector<float> out(rows * config_.vocab);
+  (output_.empty() ? embeddings_ : output_).multiply(x.data(), rows, out.data(), pool_);
   return out;
 }
 
+std::vector<float> Model::next_logits(std::span<const int32_t> ids, Cache& cache) const {
+  const Part part{ids, &cache};
+  return forward({&part, 1});
+}
+
 std::vector<float> Model::all_logits(std::span<const int32_t> ids, Cache& cache) const {
-  const std::vector<float> x = hidden_states(ids, cache);
+  const Part part{ids, &cache};
+  const std::vector<float> x = hidden_states({&part, 1});
   std::vector<float> out(ids.size() * config_.vocab);
   (output_.empty() ? embeddings_ : output_).multiply(x.data(), ids.size(), out.data(), pool_);
   return out;

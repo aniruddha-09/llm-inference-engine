@@ -37,7 +37,12 @@ class Model {
   // for the token after the last one, one for each token of the vocabulary.
   // If the tokens are refused, the cache stays as it was.
   std::vector<float> next_logits(std::span<const int32_t> ids, Cache& cache) const;
-  // The same for every new position, one row after another.
+  // Reads the next tokens of several texts at once, each with its own cache. Weights come
+  // from memory once for all of them, which is what makes this faster than one by one. Returns
+  // one row of scores for each part that wants them. They are the same to the last bit as alone.
+  struct Part { std::span<const int32_t> ids; Cache* cache; bool wants_logits = true; };
+  std::vector<float> forward(std::span<const Part> parts) const;
+  // Scores for every new position of one text, one row after another.
   std::vector<float> all_logits(std::span<const int32_t> ids, Cache& cache) const;
 
  private:
@@ -45,8 +50,8 @@ class Model {
     std::vector<float> attention_norm, q_norm, k_norm, mlp_norm;
     Matrix q, k, v, o, gate, up, down;
   };
-  std::vector<float> hidden_states(std::span<const int32_t> ids, Cache& cache) const;
-  void attention(size_t index, std::vector<float>& x, size_t count, Cache& cache, std::span<const float> turns) const;
+  std::vector<float> hidden_states(std::span<const Part> parts) const;
+  void attention(size_t index, std::vector<float>& x, size_t count, std::span<const Part> parts, std::span<const float> turns) const;
   void feed_forward(const Layer& layer, std::vector<float>& x, size_t count) const;
 
   Config config_;
