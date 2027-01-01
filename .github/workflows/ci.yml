@@ -14,7 +14,10 @@ jobs:
         include:
           - { name: gcc, cxx: g++, flags: "" }
           - { name: clang, cxx: clang++, flags: "" }
-          - { name: sanitizers, cxx: g++, flags: "-DENGINE_SANITIZE=ON -DCMAKE_BUILD_TYPE=Debug" }
+          - { name: AVX2 only, cxx: g++, flags: "-DENGINE_ARCH=haswell" }
+          - { name: no AVX2, cxx: g++, flags: "-DENGINE_ARCH=x86-64" }
+          - { name: memory errors, cxx: g++, flags: "-DENGINE_SANITIZE=address,undefined -DCMAKE_BUILD_TYPE=Debug" }
+          - { name: thread errors, cxx: g++, flags: "-DENGINE_SANITIZE=thread -DCMAKE_BUILD_TYPE=RelWithDebInfo" }
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4
