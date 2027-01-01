@@ -24,7 +24,7 @@ a = argparse.ArgumentParser()
 a.add_argument("--model", required=True)
 a.add_argument("--engine", default="build/llm-engine")
 a.add_argument("--texts", type=int, default=20000)
-a.add_argument("--new-tokens", type=int, default=12)
+a.add_argument("--new-tokens", type=int, default=64)
 a.add_argument("--tolerance", type=float, default=2e-3)
 a = a.parse_args()
 run = lambda *args, **more: subprocess.run([a.engine, args[0], "--model", a.model, *args[1:]], check=True, capture_output=True, **more).stdout
@@ -49,9 +49,10 @@ for prompt in PROMPTS:
     print(f"scores: largest difference {off:.6f} (scores reach {np.abs(want).max():.1f}), best token {'the same everywhere' if same else 'DIFFERENT'}: {prompt[:30]!r}")
     failed |= not (off < a.tolerance and same)
 
-prompt = PROMPTS[0]
-ids = tokenizer(prompt, return_tensors="pt").input_ids
-want = tokenizer.decode(model.generate(ids, max_new_tokens=a.new_tokens, do_sample=False)[0, ids.shape[1]:], skip_special_tokens=True)
-got = run("generate", "--raw", "--prompt", prompt, "--max-tokens", str(a.new_tokens)).decode()[:-1]
-print(f"text: {'the same' if got == want else 'DIFFERENT'}: {got!r}" + ("" if got == want else f" instead of {want!r}"))
-sys.exit(failed or got != want)
+for prompt in PROMPTS:
+    ids = tokenizer(prompt, add_special_tokens=False, return_tensors="pt").input_ids
+    want = tokenizer.decode(model.generate(ids, attention_mask=torch.ones_like(ids), max_new_tokens=a.new_tokens, do_sample=False)[0, ids.shape[1]:], skip_special_tokens=True)
+    got = run("generate", "--raw", "--prompt", prompt, "--max-tokens", str(a.new_tokens)).decode()[:-1]
+    print(f"text: {'the same' if got == want else 'DIFFERENT'}: {got[:60]!r}" + ("" if got == want else f"\n    got {got!r}\n    instead of {want!r}"))
+    failed |= got != want
+sys.exit(failed)
