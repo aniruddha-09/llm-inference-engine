@@ -24,3 +24,12 @@ jobs:
       - run: cmake -S . -B build -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} ${{ matrix.flags }}
       - run: cmake --build build -j
       - run: ctest --test-dir build --output-on-failure
+  # The machines here have no graphics card, so this only shows that the code for it compiles.
+  cuda:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m venv .venv && .venv/bin/pip -q install "nvidia-cuda-nvcc==13.5.*" "nvidia-cuda-runtime==13.5.*"
+      - run: CUDACXX=$(echo $PWD/.venv/lib/python3*/site-packages/nvidia/cu13/bin/nvcc) cmake -S . -B build -DENGINE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86
+      - run: cmake --build build -j
+      - run: ctest --test-dir build --output-on-failure
