@@ -156,17 +156,22 @@ void Model::attention(size_t index, std::vector<float>& x, size_t count, std::sp
       std::copy_n(key, d, cache.keys(index, g, past + t - first));
       std::copy_n(&v[t * kn + g * d], d, cache.values(index, g, past + t - first));
     }
-    const float *keys = cache.keys(index, g, 0), *values = cache.values(index, g, 0);
+    constexpr size_t kTokens = BlockPool::kTokens;
     for (size_t i = g * share; i < (g + 1) * share; ++i)
       for (size_t t = first; t < end; ++t) {
         float *query = &q[t * qn + i * d], *out = &joined[t * qn + i * d];
         prepare(query, t, layer.q_norm);
         const size_t seen = past + t - first + 1;  // itself and everything before it
         scores.resize(seen);
-        for (size_t s = 0; s < seen; ++s) scores[s] = dot(query, keys + s * d, d) * scale;
+        for (size_t s = 0; s < seen; s += kTokens) {
+          const float* keys = cache.keys(index, g, s);
+          for (size_t j = 0, n = std::min(kTokens, seen - s); j < n; ++j) scores[s + j] = dot(query, keys + j * d, d) * scale;
+        }
         softmax(scores);
-        for (size_t s = 0; s < seen; ++s)
-          for (size_t j = 0; j < d; ++j) out[j] += scores[s] * values[s * d + j];
+        for (size_t s = 0; s < seen; ++s) {
+          const float* value = cache.values(index, g, s);
+          for (size_t j = 0; j < d; ++j) out[j] += scores[s] * value[j];
+        }
       }
   };
   std::vector<size_t> starts;
@@ -206,6 +211,8 @@ std::vector<float> Model::hidden_states(std::span<const Part> parts) const {
       if (id < 0 || size_t(id) >= c.vocab) throw std::invalid_argument("token " + std::to_string(id) + " is not in the vocabulary");
     count += ids.size();
   }
+  for (const Part& p : parts)
+    if (!p.cache->reserve(p.ids.size())) throw std::runtime_error("there is no memory left for the cache");
   std::vector<float> x(count * c.hidden), turns(count * c.head_dim);
   const size_t half = c.head_dim / 2;
   size_t t = 0;
@@ -222,7 +229,7 @@ std::vector<float> Model::hidden_states(std::span<const Part> parts) const {
     attention(i, x, count, parts, turns);
     feed_forward(layers_[i], x, count);
   }
-  for (const Part& p : parts) p.cache->size_ += p.ids.size();
+  for (const Part& p : parts) p.cache->add(p.ids);
   for (t = 0; t < count; ++t) rms_norm({&x[t * c.hidden], c.hidden}, norm_, c.norm_eps);
   return x;
 }
