@@ -27,7 +27,7 @@ a.add_argument("--texts", type=int, default=20000)
 a.add_argument("--new-tokens", type=int, default=64)
 a.add_argument("--tolerance", type=float, default=2e-3)
 a = a.parse_args()
-run = lambda *args, **more: subprocess.run([a.engine, args[0], "--model", a.model, *args[1:]], check=True, capture_output=True, **more).stdout
+run = lambda *args, **more: subprocess.run([a.engine, args[0], "--model", a.model, *([] if args[0] == "tokenize" else ["--weights", "f32"]), *args[1:]], check=True, capture_output=True, **more).stdout
 failed = False
 
 tokenizer = AutoTokenizer.from_pretrained(a.model)
