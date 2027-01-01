@@ -174,7 +174,7 @@ void Api::complete(const HttpRequest& request, HttpReply& reply, bool chat) {
   std::snprintf(id, sizeof id, "%s-%016llx", chat ? "chatcmpl" : "cmpl", static_cast<unsigned long long>(random_number()));
   const auto start = [&](const char* object) { return std::string(R"({"id":")") + id + R"(","object":")" + object + R"(","created":)" + std::to_string(std::time(nullptr)) + R"(,"model":)" + quote(options_.model_name); };
   const auto usage = [&](size_t made) {
-    return R"("usage":{"prompt_tokens":)" + std::to_string(prompt_tokens) + R"(,"completion_tokens":)" + std::to_string(made) + R"(,"total_tokens":)" + std::to_string(prompt_tokens + made) + "}";
+    return R"("usage":{"prompt_tokens":)" + std::to_string(prompt_tokens) + R"(,"completion_tokens":)" + std::to_string(made) + R"(,"total_tokens":)" + std::to_string(prompt_tokens + made) + R"(,"prompt_tokens_details":{"cached_tokens":)" + std::to_string(job->saved()) + "}}";
   };
   const std::string head = start(chat ? "chat.completion.chunk" : "text_completion");
   const auto chunk = [&](const std::string& delta, const char* finish) {
@@ -231,7 +231,15 @@ void Api::handle(const HttpRequest& request, HttpReply& reply) {
       const std::string* given_key = request.header("authorization");
       if (!given_key || !same_secret(*given_key, "Bearer " + options_.key)) throw ApiError{401, "The API key is missing or wrong", "", "invalid_api_key"};
     }
-    if (request.path == "/v1/models") {
+    if (request.path == "/stats") {
+      only("GET");
+      const Scheduler::Stats s = scheduler_.stats();
+      std::string out = "{";
+      for (const auto& [name, value] : std::initializer_list<std::pair<const char*, uint64_t>>{{"running", s.running}, {"waiting", s.waiting}, {"blocks", s.blocks}, {"blocks_in_use", s.blocks_in_use}, {"blocks_kept", s.blocks_kept},
+                                                                                              {"prompt_tokens", s.prompt_tokens}, {"prompt_tokens_saved", s.prompt_tokens_saved}, {"tokens", s.tokens}, {"stepped_back", s.stepped_back}})
+        out += (out.size() > 1 ? "," : "") + quote(name) + ":" + std::to_string(value);
+      reply.send(200, out + "}");
+    } else if (request.path == "/v1/models") {
       only("GET");
       reply.send(200, R"({"object":"list","data":[{"id":)" + quote(options_.model_name) + R"(,"object":"model","created":0,"owned_by":"llm-inference-engine"}]})");
     } else if (request.path == "/v1/chat/completions" || request.path == "/v1/completions") {

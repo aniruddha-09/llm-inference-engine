@@ -34,7 +34,7 @@ target_link_libraries(llm-engine PRIVATE engine)
 
 enable_testing()
 add_executable(engine_tests
-  tests/main.cpp tests/test_json.cpp tests/test_matrix.cpp tests/test_safetensors.cpp
+  tests/main.cpp tests/test_cache.cpp tests/test_json.cpp tests/test_matrix.cpp tests/test_safetensors.cpp
   tests/test_server.cpp tests/test_tokenizer.cpp tests/test_model.cpp)
 target_link_libraries(engine_tests PRIVATE engine)
 target_compile_definitions(engine_tests PRIVATE TEST_DATA="${CMAKE_SOURCE_DIR}/tests/data")

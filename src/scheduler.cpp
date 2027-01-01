@@ -2,10 +2,10 @@
 
 #include <algorithm>
 #include <cstdio>
-#include <iterator>
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace engine {
 
@@ -30,9 +30,12 @@ void Job::finish(End end) {
   changed_.notify_one();
 }
 
-Scheduler::Scheduler(const Model& model, ThreadPool& pool, Limits limits) : model_(model), pool_(pool), limits_(limits) {
+Scheduler::Scheduler(const Model& model, ThreadPool& pool, Limits limits) : model_(model), pool_(pool), limits_(limits), blocks_(model.config(), limits.blocks, limits.share) {
   if (limits.context < 2 || limits.context > model.config().max_positions) throw std::invalid_argument("the context must be between 2 and " + std::to_string(model.config().max_positions));
   if (limits.together == 0 || limits.together > 1024) throw std::invalid_argument("between 1 and 1024 requests can run together");
+  // Then the oldest request can always finish, whatever the others do.
+  if (BlockPool::blocks_for(limits.context) > limits.blocks) throw std::invalid_argument("the cache is too small for the context: " + std::to_string(limits.context) + " tokens need " + std::to_string(BlockPool::blocks_for(limits.context)) + " blocks, and there are " + std::to_string(limits.blocks));
+  counts_.blocks = stats_.blocks = limits.blocks;
   thread_ = std::thread([this] { loop(); });
 }
 
@@ -43,7 +46,8 @@ Scheduler::~Scheduler() {
     work_.notify_one();
   }
   thread_.join();
-  for (const auto& r : running_) r->job->finish(Job::End::kCancelled);
+  for (const Runners* list : {&running_, &next_})
+    for (const auto& r : *list) r->job->finish(Job::End::kCancelled);
   for (const auto& job : waiting_) job->finish(Job::End::kCancelled);
 }
 
@@ -53,10 +57,17 @@ std::shared_ptr<Job> Scheduler::submit(Generation g) {
   auto job = std::make_shared<Job>(std::move(g));
   const std::lock_guard lock(mutex_);
   std::erase_if(waiting_, [](const auto& j) { return j->cancelled_.load(); });
-  if (stop_ || waiting_.size() >= limits_.waiting + limits_.together - busy_) return nullptr;
+  if (stop_ || waiting_.size() + stats_.running >= limits_.waiting + limits_.together) return nullptr;
   waiting_.push_back(job);
   work_.notify_one();
   return job;
+}
+
+Scheduler::Stats Scheduler::stats() const {
+  const std::lock_guard lock(mutex_);
+  Stats s = stats_;
+  s.waiting = waiting_.size();
+  return s;
 }
 
 void Scheduler::loop() {
@@ -68,62 +79,126 @@ void Scheduler::loop() {
       for (const auto& r : running_) r->end = Job::End::kFailed;
     }
     // First the place is free, and only then the client hears about it. It may ask again at once.
-    const auto done = std::stable_partition(running_.begin(), running_.end(), [](const auto& r) { return !r->end; });
-    const std::vector<std::unique_ptr<Running>> ended(std::make_move_iterator(done), std::make_move_iterator(running_.end()));
-    running_.erase(done, running_.end());
+    std::vector<std::pair<std::shared_ptr<Job>, Job::End>> ended;
+    for (const auto& r : running_)
+      if (r->end) ended.emplace_back(r->job, *r->end);
+    std::erase_if(running_, [](const auto& r) { return r->end.has_value(); });
     {
       const std::lock_guard lock(mutex_);
-      busy_ = running_.size();
+      show();
     }
-    for (const auto& r : ended) r->job->finish(*r->end);
+    for (const auto& [job, end] : ended) job->finish(end);
   }
+}
+
+void Scheduler::show() {
+  counts_.running = running_.size() + next_.size();
+  counts_.blocks_kept = blocks_.kept();
+  counts_.blocks_in_use = blocks_.size() - blocks_.available();
+  stats_ = counts_;
 }
 
 bool Scheduler::admit() {
-  std::erase_if(running_, [](const auto& r) { return r->job->cancelled_.load(); });
+  for (Runners* list : {&running_, &next_}) std::erase_if(*list, [](const auto& r) { return r->job->cancelled_.load(); });
   std::unique_lock lock(mutex_);
-  busy_ = running_.size();
-  work_.wait(lock, [&] { return stop_ || !waiting_.empty() || !running_.empty(); });
-  while (!stop_ && !waiting_.empty() && running_.size() < limits_.together) {
-    const std::shared_ptr<Job> job = std::move(waiting_.front());
-    waiting_.pop_front();
-    const Generation& g = job->generation_;
-    try {
-      running_.push_back(std::unique_ptr<Running>(new Running{job, {model_.config(), g.prompt.size() + g.max_tokens}, Sampler(g.sampling), 0, 0, {}}));
-    } catch (const std::bad_alloc&) { job->finish(Job::End::kFailed); }
+  show();
+  work_.wait(lock, [&] { return stop_ || !waiting_.empty() || !running_.empty() || !next_.empty(); });
+  while (!stop_ && running_.size() < limits_.together) {
+    if (next_.empty()) {
+      if (waiting_.empty()) break;
+      next_.push_back(std::make_unique<Running>(std::move(waiting_.front()), arrived_++, blocks_));
+      waiting_.pop_front();
+    }
+    if (!start(next_.front())) break;  // the others stay behind it, or a large request would never get its turn
+    next_.pop_front();
   }
-  busy_ = running_.size();
+  show();
   return !stop_;
 }
 
+// Gives a request memory for all it has to read, if there is enough.
+bool Scheduler::start(std::unique_ptr<Running>& r) {
+  const size_t saved = r->cache.borrow(r->text);
+  // Those who are writing get some room to go on. Otherwise somebody would have to step back at once.
+  const size_t need = BlockPool::blocks_for(r->unread()) + (running_.empty() ? 0 : running_.size() + 1);
+  if (need > blocks_.available() || !r->cache.reserve(r->unread())) {
+    r->cache.truncate(0);
+    return false;
+  }
+  if (r->made == 0) r->saved = saved;
+  const auto place = std::find_if(running_.begin(), running_.end(), [&](const auto& o) { return o->number > r->number; });
+  running_.insert(place, std::move(r));
+  return true;
+}
+
+void Scheduler::step_back() {
+  ++counts_.stepped_back;
+  running_.back()->cache.truncate(0);
+  next_.push_front(std::move(running_.back()));
+  running_.pop_back();
+}
+
+// Whether somebody who came earlier is reading the same block right now. Then it is better to wait for it.
+bool Scheduler::same_ahead(const Running& r) const {
+  constexpr size_t kTokens = BlockPool::kTokens;
+  const size_t at = r.cache.size();
+  if (!limits_.share || at % kTokens || at + kTokens >= r.text.size()) return false;
+  const auto block = r.text.begin() + static_cast<std::ptrdiff_t>(at);
+  return std::any_of(running_.begin(), running_.end(), [&](const auto& o) {
+    return o->number < r.number && o->unread() > 1 && o->cache.size() / kTokens == at / kTokens && o->cache.before() == r.cache.before() && o->text.size() >= at + kTokens &&
+           std::equal(block, block + kTokens, o->text.begin() + static_cast<std::ptrdiff_t>(at));
+  });
+}
+
 void Scheduler::step() {
+  for (size_t i = 0; i < running_.size(); ++i) {
+    Running& r = *running_[i];
+    if (r.unread() > 1) {
+      const size_t saved = r.cache.borrow(r.text);  // somebody may have read on in the meantime
+      if (r.made == 0) r.saved += saved;
+    }
+    while (i < running_.size() && !r.cache.reserve(1)) step_back();  // in the end it is this one's own turn
+  }
+
   // Reading a prompt makes the step longer for those who are writing, so then it goes in smaller
   // pieces. New requests share them evenly, so a short prompt is not stuck behind a long one.
   constexpr size_t kAlone = 128, kBeside = 32;
-  const auto readers = static_cast<size_t>(std::count_if(running_.begin(), running_.end(), [](const auto& r) { return r->reading(); }));
-  const size_t piece = std::max<size_t>(1, (readers == running_.size() ? kAlone : kBeside) / std::max<size_t>(1, readers));
-
+  std::vector<Running*> reading, writing;
+  for (const auto& r : running_) {
+    if (r->unread() == 1) writing.push_back(r.get());
+    else if (!same_ahead(*r)) reading.push_back(r.get());
+  }
+  const size_t piece = std::max<size_t>(1, (writing.empty() ? kAlone : kBeside) / std::max<size_t>(1, reading.size()));
   std::vector<Model::Part> parts;
   std::vector<Running*> choosing;
-  for (const auto& r : running_) {
-    const std::span<const int32_t> prompt = r->job->generation_.prompt;
-    const size_t at = r->cache.size(), n = std::min(piece, prompt.size() - std::min(at, prompt.size()));
-    const bool done = at + n >= prompt.size();  // with the prompt
-    parts.push_back({r->reading() ? prompt.subspan(at, n) : std::span<const int32_t>(&r->last, 1), &r->cache, done});
-    if (done) choosing.push_back(r.get());
-  }
+  for (const auto& list : {writing, reading})
+    for (Running* r : list) {
+      const size_t n = std::min(piece, r->unread());
+      const bool done = n == r->unread();
+      parts.push_back({std::span(r->text).subspan(r->cache.size(), n), &r->cache, done});
+      if (done) choosing.push_back(r);
+    }
   if (parts.empty()) return;
   const std::vector<float> logits = model_.forward(parts);
 
   const size_t vocab = model_.config().vocab;
+  std::vector<int32_t> tokens(choosing.size());
   pool_.run(choosing.size(), [&](size_t from, size_t to) {
-    for (; from < to; ++from) choosing[from]->last = choosing[from]->sampler.pick({&logits[from * vocab], vocab});
+    for (; from < to; ++from) tokens[from] = choosing[from]->sampler.pick({&logits[from * vocab], vocab});
   });
   const auto& stops = model_.config().stop_ids;
-  for (Running* r : choosing) {
-    if (std::find(stops.begin(), stops.end(), r->last) != stops.end()) { r->end = Job::End::kStop; continue; }
-    r->job->push(r->last);
-    if (++r->made == r->job->generation_.max_tokens) r->end = Job::End::kLength;
+  for (size_t i = 0; i < choosing.size(); ++i) {
+    Running& r = *choosing[i];
+    if (r.made == 0) {
+      r.job->saved_ = r.saved;
+      counts_.prompt_tokens += r.text.size();
+      counts_.prompt_tokens_saved += r.saved;
+    }
+    if (std::find(stops.begin(), stops.end(), tokens[i]) != stops.end()) { r.end = Job::End::kStop; continue; }
+    r.text.push_back(tokens[i]);
+    r.job->push(tokens[i]);
+    ++counts_.tokens;
+    if (++r.made == r.job->generation_.max_tokens) r.end = Job::End::kLength;
   }
 }
 

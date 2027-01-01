@@ -46,6 +46,8 @@ constexpr const char* kHelp =
       --port <n>            (default 8080)
       --context <n>         Most tokens of one conversation with its answer (default 2048)
       --together <n>        How many requests are worked on at once (default 8)
+      --cache-mb <n>        Memory for what the model remembers, for everybody (default 1024)
+      --no-sharing          Keep nothing of a text for others that begin the same
       --queue <n>           How many requests may wait (default 16)
       --name <name>         What the model is called (default: the name of its folder)
       If the variable ENGINE_API_KEY is set, every request needs that key
@@ -76,8 +78,8 @@ Options read_options(int argc, char** argv) {
   for (int i = 2; i < argc; ++i) {
     const std::string arg = argv[i];
     const auto one_of = [&](std::initializer_list<const char*> l) { return std::any_of(l.begin(), l.end(), [&](const char* s) { return arg == s; }); };
-    if (one_of({"--think", "--raw", "--no-cache", "--chat"})) out.values[arg.substr(2)] = "";
-    else if (!one_of({"--model", "--prompt", "--system", "--max-tokens", "--ids", "--out", "--file", "--tokens", "--weights", "--threads", "--host", "--port", "--context", "--together", "--queue", "--name"})) throw std::invalid_argument("unknown option " + arg);
+    if (one_of({"--think", "--raw", "--no-cache", "--chat", "--no-sharing"})) out.values[arg.substr(2)] = "";
+    else if (!one_of({"--model", "--prompt", "--system", "--max-tokens", "--ids", "--out", "--file", "--tokens", "--weights", "--threads", "--host", "--port", "--context", "--together", "--cache-mb", "--queue", "--name"})) throw std::invalid_argument("unknown option " + arg);
     else if (++i >= argc) throw std::invalid_argument(arg + " needs a value");
     else out.values[arg.substr(2)] = argv[i];
   }
@@ -141,7 +143,7 @@ int generate(const Options& o) {
   std::cout << stream.finish() << std::endl;
   std::fprintf(stderr, "Prompt: %zu tokens, first token after %.2f s\n", prompt_size, reading);
   if (made > 1) std::fprintf(stderr, "Then: %d tokens in %.2f s, %.2f tokens per second\n", made - 1, writing, (made - 1) / std::max(writing, 1e-9));
-  std::fprintf(stderr, "Cache: %.1f MB\n", static_cast<double>(cache.bytes()) / 1e6);
+  std::fprintf(stderr, "Cache: %.1f MB\n", static_cast<double>(BlockPool::blocks_for(cache.size()) * BlockPool::block_bytes(config)) / 1e6);
   return 0;
 }
 
@@ -161,7 +163,7 @@ int serve(const Options& o) {
   const Config& config = engine.model.config();
   const char* key = std::getenv("ENGINE_API_KEY");
   const auto folder = std::filesystem::weakly_canonical(dir).filename().string();
-  const Scheduler::Limits limits{.context = std::min(size_t(whole_number(o.get("context", "2048"))), config.max_positions), .together = size_t(whole_number(o.get("together", "8"))), .waiting = size_t(whole_number(o.get("queue", "16")))};
+  const Scheduler::Limits limits{.context = std::min(size_t(whole_number(o.get("context", "2048"))), config.max_positions), .together = size_t(whole_number(o.get("together", "8"))), .waiting = size_t(whole_number(o.get("queue", "16"))), .blocks = size_t(whole_number(o.get("cache-mb", "1024"))) * 1024 * 1024 / BlockPool::block_bytes(config), .share = !o.has("no-sharing")};
   Scheduler scheduler(engine.model, engine.pool, limits);
   Api api(tokenizer, scheduler, {.model_name = o.get("name", folder), .key = key ? key : "", .defaults = config.sampling});
   HttpServer server(host, static_cast<uint16_t>(port), {}, [&](const HttpRequest& request, HttpReply& reply) {
@@ -171,7 +173,7 @@ int serve(const Options& o) {
     std::fprintf(stderr, "%s %s %d %.0f ms\n", request.method.c_str(), request.path.c_str(), reply.status(), ms);
   });
   std::fprintf(stderr, "Serving %s on http://%s:%u/v1 (%zu threads, %s%s)\n", o.get("name", folder).c_str(), host.c_str(), server.port(), engine.pool.threads(), kernel_name(), key && *key ? ", with a key" : "");
-  std::fprintf(stderr, "%zu requests at once, %zu tokens each: up to %.1f GB for their caches\n", limits.together, limits.context, static_cast<double>(Cache(config, limits.context).bytes() * limits.together) / 1e9);
+  std::fprintf(stderr, "Up to %zu requests at once with %zu tokens each, and cache memory for %zu tokens in all\n", limits.together, limits.context, limits.blocks * BlockPool::kTokens);
   int signal = 0;
   sigwait(&signals, &signal);
   std::fprintf(stderr, "Stopping\n");

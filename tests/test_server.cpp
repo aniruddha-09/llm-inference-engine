@@ -30,7 +30,7 @@ struct TestServer {
   Api api;
   HttpServer server;
   explicit TestServer(const std::string& key = "", size_t queue = 16, HttpServer::Limits limits = {})
-      : scheduler(model, pool, {64, 4, queue}), api(tokenizer, scheduler, {"tiny", key, {}}), server("127.0.0.1", 0, limits, [this](const HttpRequest& q, HttpReply& r) { api.handle(q, r); }) {}
+      : scheduler(model, pool, {64, 4, queue, 16}), api(tokenizer, scheduler, {"tiny", key, {}}), server("127.0.0.1", 0, limits, [this](const HttpRequest& q, HttpReply& r) { api.handle(q, r); }) {}
 };
 
 struct Client {
@@ -262,11 +262,11 @@ TEST("scheduler: an answer is the same alone and among others") {
   constexpr int kJobs = 40;
   std::vector<Finished> alone;
   {
-    Scheduler one(model, pool, {64, 1, 0});
+    Scheduler one(model, pool, {64, 1, 0, 4, false});
     for (int i = 0; i < kJobs; ++i) alone.push_back(collect(*one.submit(order(i, sizes(i).first, sizes(i).second))));
   }
   ThreadPool other_pool(2);
-  Scheduler many(model, other_pool, {64, 7, 1000});
+  Scheduler many(model, other_pool, {64, 7, 1000, 40});
   std::vector<std::shared_ptr<Job>> jobs, leaving;
   for (int i = 0; i < kJobs; ++i) {
     jobs.push_back(many.submit(order(i, sizes(i).first, sizes(i).second)));
@@ -281,10 +281,61 @@ TEST("scheduler: an answer is the same alone and among others") {
   }
 }
 
+TEST("scheduler: with too little memory the answers are the same") {
+  ThreadPool pool(3);
+  const Model model(kDir, Format::kQ8, pool);
+  constexpr int kJobs = 30;
+  const auto make = [](int i) {  // some begin the same
+    Generation g = order(i, size_t(1 + i * 7 % 20), size_t(30 + i % 10));
+    if (i % 3 == 0) g.prompt = order(7, size_t(18 + i % 5), 1).prompt;
+    return g;
+  };
+  std::vector<Finished> alone;
+  {
+    Scheduler one(model, pool, {64, 1, 0, 4, false});
+    for (int i = 0; i < kJobs; ++i) alone.push_back(collect(*one.submit(make(i))));
+  }
+  for (const bool share : {false, true}) {
+    Scheduler tight(model, pool, {64, 6, 100, 7, share});  // six requests need up to 24 blocks
+    std::vector<std::shared_ptr<Job>> jobs;
+    for (int i = 0; i < kJobs; ++i) jobs.push_back(tight.submit(make(i)));
+    for (size_t i = 0; i < jobs.size(); ++i) {
+      const Finished f = collect(*jobs[i]);
+      CHECK(f.tokens == alone[i].tokens && f.end == alone[i].end);
+    }
+    const Scheduler::Stats s = tight.stats();
+    CHECK(s.stepped_back > 0);
+    CHECK(s.blocks_in_use == 0 && s.running == 0);  // everything was given back
+    CHECK(share ? s.prompt_tokens_saved > 0 : s.prompt_tokens_saved == 0 && s.blocks_kept == 0);
+  }
+}
+
+TEST("scheduler: the same prompt is only read once") {
+  ThreadPool pool(1);
+  const Model model(kDir, Format::kF32, pool);
+  Scheduler s(model, pool, {64, 8, 8, 32});
+  const Generation g = order(3, 50, 2);
+  std::vector<std::shared_ptr<Job>> jobs;
+  for (int i = 0; i < 6; ++i) jobs.push_back(s.submit(g));
+  const Finished first = collect(*jobs[0]);
+  for (size_t i = 1; i < jobs.size(); ++i) {  // all at once, and still only the first one works for them
+    CHECK(collect(*jobs[i]).tokens == first.tokens);
+    CHECK(jobs[i]->saved() == 48);
+  }
+  CHECK(jobs[0]->saved() == 0);
+  const auto later = s.submit(g);
+  CHECK(collect(*later).tokens == first.tokens && later->saved() == 48);
+  Generation other = g;
+  other.prompt[20] += 1;  // from here on everything is different, also where the tokens are the same
+  const auto changed = s.submit(other);
+  (void)collect(*changed);
+  CHECK(changed->saved() == 16);
+}
+
 TEST("scheduler: a short request does not wait for a long one") {
   ThreadPool pool(2);
   const Model model(kDir, Format::kF32, pool);
-  Scheduler s(model, pool, {64, 2, 4});
+  Scheduler s(model, pool, {64, 2, 4, 8});
   Generation g;
   for (int seed = 0; g.prompt.empty(); seed += 3)  // find an answer that does not stop by itself
     if (const auto o = order(seed, 4, 60); collect(*s.submit(o)).tokens.size() == 60) g = o;
@@ -306,9 +357,10 @@ TEST("scheduler: a short request does not wait for a long one") {
 TEST("scheduler: queue, cancel and shutdown") {
   ThreadPool pool(1);
   const Model model(kDir, Format::kF32, pool);
-  auto scheduler = std::make_unique<Scheduler>(model, pool, Scheduler::Limits{64, 1, 2});
-  CHECK_THROWS(Scheduler(model, pool, {65, 1, 1}));
-  CHECK_THROWS(Scheduler(model, pool, {64, 0, 1}));
+  auto scheduler = std::make_unique<Scheduler>(model, pool, Scheduler::Limits{64, 1, 2, 4});
+  CHECK_THROWS(Scheduler(model, pool, {65, 1, 1, 8}));
+  CHECK_THROWS(Scheduler(model, pool, {64, 0, 1, 8}));
+  CHECK_THROWS(Scheduler(model, pool, {64, 1, 1, 3}));
   CHECK_THROWS(scheduler->submit({{}, 1, {}}));
   CHECK_THROWS(scheduler->submit({{1}, 64, {}}));
   std::vector<std::shared_ptr<Job>> jobs;
