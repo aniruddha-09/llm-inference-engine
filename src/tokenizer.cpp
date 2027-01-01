@@ -125,16 +125,25 @@ Tokenizer::Tokenizer(const std::string& path) {
 }
 
 std::vector<int32_t> Tokenizer::encode(std::string_view text) const {
+  const Piece all{std::string(text), true};
+  return encode({&all, 1});
+}
+
+std::vector<int32_t> Tokenizer::encode(std::span<const Piece> pieces) const {
   std::vector<int32_t> out;
-  size_t plain = 0;
-  for (size_t i = 0; i < text.size();) {
-    const auto hit = std::find_if(added_.begin(), added_.end(), [&](const Added& a) { return text.substr(i, a.text.size()) == a.text; });
-    if (hit == added_.end()) { ++i; continue; }
-    encode_plain(text.substr(plain, i - plain), out);
-    out.push_back(hit->id);
-    plain = i += hit->text.size();
+  std::string plain;  // goes on from one piece to the next, because a token may reach over the border
+  for (const auto& [text, trusted] : pieces) {
+    if (!trusted) { plain += text; continue; }
+    for (size_t i = 0; i < text.size();) {
+      const auto hit = std::find_if(added_.begin(), added_.end(), [&](const Added& a) { return text.compare(i, a.text.size(), a.text) == 0; });
+      if (hit == added_.end()) { plain += text[i++]; continue; }
+      encode_plain(plain, out);
+      plain.clear();
+      out.push_back(hit->id);
+      i += hit->text.size();
+    }
   }
-  encode_plain(text.substr(plain), out);
+  encode_plain(plain, out);
   return out;
 }
 
@@ -193,11 +202,20 @@ std::string Tokenizer::decode(std::span<const int32_t> ids) const {
 
 bool Tokenizer::is_special(int32_t id) const { return id >= 0 && size_t(id) < special_.size() && special_[size_t(id)]; }
 
-std::string chat_prompt(std::string_view user, std::string_view system, bool thinking) {
-  std::string out;
-  if (!system.empty()) out.append("<|im_start|>system\n").append(system).append("<|im_end|>\n");
-  out.append("<|im_start|>user\n").append(user).append("<|im_end|>\n<|im_start|>assistant\n");
-  if (!thinking) out.append("<think>\n\n</think>\n\n");
+std::vector<Tokenizer::Piece> chat_prompt(std::span<const Message> messages, bool thinking) {
+  std::vector<Tokenizer::Piece> out;
+  for (const auto& [role, text] : messages) {
+    std::string_view shown = text;
+    if (role == "assistant")  // earlier thoughts are left out
+      if (const size_t end = shown.rfind("</think>"); end != shown.npos) {
+        shown.remove_prefix(end + 8);
+        shown.remove_prefix(std::min(shown.find_first_not_of('\n'), shown.size()));
+      }
+    out.push_back({"<|im_start|>" + role + "\n", true});
+    out.push_back({std::string(shown), false});
+    out.push_back({"<|im_end|>\n", true});
+  }
+  out.push_back({thinking ? "<|im_start|>assistant\n" : "<|im_start|>assistant\n<think>\n\n</think>\n\n", true});
   return out;
 }
 
