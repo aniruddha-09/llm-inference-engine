@@ -8,9 +8,11 @@ a.add_argument("--url", default="http://127.0.0.1:8080/v1")
 a.add_argument("--clients", type=int, default=8)
 a.add_argument("--requests", type=int, default=0, help="in all, default: one for each client")
 a.add_argument("--max-tokens", type=int, default=64)
+a.add_argument("--shared", type=int, default=0, help="begin every request with the same instructions of about this many tokens")
 a = a.parse_args()
 url, total = urlparse(a.url), a.requests or a.clients
 TOPICS = ["trains", "the sea", "cricket", "rain", "tea", "old forts", "kites", "the moon", "bread", "elephants", "maps", "drums"]
+RULES = "".join(f"Rule {i}: always be kind, short and clear about point {i}. " for i in range(a.shared // 17))
 results, lock, todo = [], threading.Lock(), list(range(total))
 
 
@@ -19,7 +21,7 @@ def client():
         with lock:
             if not todo: return
             i = todo.pop(0)
-        body = {"messages": [{"role": "user", "content": f"Write a long story about {TOPICS[i % len(TOPICS)]}, number {i}."}], "max_tokens": a.max_tokens, "temperature": 0, "stream": True, "stream_options": {"include_usage": True}}
+        body = {"messages": [*([{"role": "system", "content": RULES}] if RULES else []), {"role": "user", "content": f"Write a long story about {TOPICS[i % len(TOPICS)]}, number {i}."}], "max_tokens": a.max_tokens, "temperature": 0, "stream": True, "stream_options": {"include_usage": True}}
         c = http.client.HTTPConnection(url.hostname, url.port, timeout=600)
         start, times = time.perf_counter(), []
         c.request("POST", url.path + "/chat/completions", json.dumps(body), {"Content-Type": "application/json", "Authorization": f"Bearer {os.environ.get('ENGINE_API_KEY', 'none')}"})
