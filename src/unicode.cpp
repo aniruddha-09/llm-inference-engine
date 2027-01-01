@@ -97,6 +97,12 @@ std::vector<uint32_t> decode_utf8(std::string_view text) {
   return out;
 }
 
+std::string clean_utf8(std::string_view text) {
+  std::string out;
+  for (const uint32_t cp : decode_utf8(text)) append_utf8(out, cp);
+  return out;
+}
+
 size_t incomplete_tail(std::string_view text) {
   for (size_t n = 1; n <= 3 && n <= text.size(); ++n) {
     uint32_t cp = 0;

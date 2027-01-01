@@ -38,6 +38,11 @@ TEST("unicode: the unfinished end of a stream") {
   CHECK(incomplete_tail("\x80\x80\x80\x80") == 0);
 }
 
+TEST("unicode: text that was cut off is still valid") {
+  CHECK(clean_utf8("\xE0\xA4\xAC\xE0\xA4") == "\xE0\xA4\xAC\xEF\xBF\xBD");
+  CHECK(clean_utf8("caf\xC3\xA9") == "caf\xC3\xA9");
+}
+
 TEST("tokenizer: words") {
   using W = std::vector<std::string>;
   CHECK((words("Hello world") == W{"Hello", " world"}));
