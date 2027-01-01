@@ -12,7 +12,7 @@ The goal is a server that answers many users at once on one small GPU. It is bui
 | 4 | Streaming server with an OpenAI-style API | Done |
 | 5 | Continuous batching | Done |
 | 6 | Paged cache memory, shared prompts, eviction | Done |
-| 7 | CUDA and speculative decoding | Next |
+| 7 | CUDA and speculative decoding | Written and tested without a card. Measuring on an RTX 3050 comes next |
 | 8 | Load tests against llama.cpp and vLLM | |
 
 ## Is it correct?
@@ -137,6 +137,25 @@ All answers were the same in every one of these runs. `/stats` shows the blocks,
 
 Somebody who can measure time exactly could find out whether others have sent a certain text before, because then the answer starts sooner. If people who use the server should not know that about each other, turn it off with `--no-sharing`.
 
+### Guessing ahead
+
+Texts often repeat themselves: names, code, or a text that is being quoted. The engine looks for the last few tokens further up, and guesses that what came after them will come again. The model then checks up to 8 guesses in one step (`--guesses`), which takes less time than one step for each. Only what it would have written anyway is kept, so the answer stays the same.
+
+| One answer at a time, on the 4 cores from above | Tokens per second without | With |
+|---|---|---|
+| Quote a text | 30.5 | 50.1 |
+| Repeat code with a small change | 32.0 | 40.8 |
+| Explain something | 38.0 | 39.2 |
+| Write a story | 38.0 | 35.9 |
+
+It pays where something repeats. Where nothing does, a wrong guess now and then costs a little. After wrong guesses it guesses less, and then pauses.
+
+## On a graphics card
+
+`--gpu` runs the whole model on an NVIDIA card. `tools/gpu_check.sh` gets the CUDA compiler and the model, builds, tests, measures, and writes `gpu-report.txt`. It needs Linux, or Ubuntu in WSL2 on Windows.
+
+What the card computes is in `src/gpu_kernels.h`, in a form that plain C++ can run too. So the tests have a slow copy of a card, which runs the same code one thread after another, forwards and backwards. With the real model in f32, its scores are at most 0.00005 away from those of the processor, which are checked against transformers. It cannot show how fast a card is, or find mistakes that only a real one makes. For that, the same tests run on the card if there is one.
+
 ## Tests
 
 ```bash
@@ -159,9 +178,10 @@ python3 tools/check_server.py && python3 tools/load_test.py --clients 8
 
 1. `tokenizer.cpp` cuts the text into words and joins bytes into tokens, always the pair that was learned first.
 2. `safetensors.cpp` maps the model file into memory and checks every offset before it is used.
-3. `model.cpp` looks up a vector for each token and sends it through 28 layers. In each one, attention lets tokens look at the ones before them, and a feed-forward part works on each token alone.
+3. `cpu_model.cpp`, or `gpu_model.h` on a graphics card, looks up a vector for each token and sends it through 28 layers. In each one, attention lets tokens look at the ones before them, and a feed-forward part works on each token alone.
 4. The last vector is compared with every token in the vocabulary. The best one is the next token, and it starts again.
 5. `cache.cpp` keeps the keys and values that attention made for every token, so only the new token goes through the layers. It hands them out in blocks that texts can share.
 6. `matrix.cpp` packs weights into blocks of 32 numbers that share one scale. `kernels.cpp` multiplies them with AVX2 or VNNI instructions, or in plain C++ where there are none.
 7. `thread_pool.cpp` splits each matrix over all cores. The result is the same to the last bit, whatever the number of threads.
-8. `http.cpp` has one thread for each connection, and `api.cpp` turns JSON into tokens and back. `scheduler.cpp` owns the one thread that uses the model, and decides in every step who reads and who writes. Tokens wait in a queue for each request, so a slow client never holds up the model.
+8. `http.cpp` has one thread for each connection, and `api.cpp` turns JSON into tokens and back. `scheduler.cpp` owns the one thread that uses the model, and decides in every step who reads and who writes. Tokens wait in a queue for each request, so a slow client never holds up the model. It also guesses ahead.
+9. `gpu_weights.cpp` puts the weights into the order a graphics card reads best, and `cuda.cu` starts the kernels there.
