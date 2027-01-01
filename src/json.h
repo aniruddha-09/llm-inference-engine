@@ -50,4 +50,7 @@ class Json {
   Value value_ = nullptr;
 };
 
+// The text as a JSON string, with the quotes.
+std::string quote(std::string_view text);
+
 }  // namespace engine

@@ -1,0 +1,257 @@
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <map>
+#include <memory>
+#include <thread>
+
+#include "api.h"
+#include "http.h"
+#include "json.h"
+#include "sampler.h"
+#include "test.h"
+#include "text_stream.h"
+
+using namespace engine;
+using namespace std::chrono_literals;
+
+namespace {
+
+const std::string kDir = TEST_DATA "/tiny";
+
+// A real server with the tiny model, on a free port.
+struct TestServer {
+  ThreadPool pool{2};
+  Model model{kDir, Format::kF32, pool};
+  Tokenizer tokenizer{kDir + "/tokenizer.json"};
+  Scheduler scheduler;
+  Api api;
+  HttpServer server;
+  explicit TestServer(const std::string& key = "", size_t queue = 16, HttpServer::Limits limits = {})
+      : scheduler(model, 64, queue), api(tokenizer, scheduler, {"tiny", key, {}}), server("127.0.0.1", 0, limits, [this](const HttpRequest& q, HttpReply& r) { api.handle(q, r); }) {}
+};
+
+struct Client {
+  int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  explicit Client(const TestServer& s) {
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(s.server.port());
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    const timeval patience{10, 0};
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &patience, sizeof patience);
+    if (::connect(fd, reinterpret_cast<const sockaddr*>(&a), sizeof a) != 0) throw std::runtime_error("cannot connect");
+  }
+  ~Client() { ::close(fd); }
+  Client(const Client&) = delete;
+  Client& operator=(const Client&) = delete;
+  void send(const std::string& s) { if (::send(fd, s.data(), s.size(), MSG_NOSIGNAL) != ssize_t(s.size())) throw std::runtime_error("cannot send"); }
+  std::string until(const std::string& end) {  // or until the server hangs up, if end is empty
+    std::string out;
+    char c[4096];
+    for (ssize_t n; (end.empty() || out.find(end) == out.npos) && (n = ::recv(fd, c, sizeof c, 0)) > 0;) out.append(c, size_t(n));
+    return out;
+  }
+};
+
+std::string post(const std::string& body, const std::string& path = "/v1/completions", const std::string& more = "Connection: close\r\n") {
+  return "POST " + path + " HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n" + more + "\r\n" + body;
+}
+std::string ask(const TestServer& s, const std::string& request) {
+  Client c(s);
+  c.send(request);
+  return c.until("");
+}
+int status(const std::string& answer) { return answer.size() > 12 ? std::stoi(answer.substr(9, 3)) : 0; }
+Json body(const std::string& answer) { return Json::parse(std::string_view(answer).substr(answer.find("\r\n\r\n") + 4)); }
+
+// The events of a chunked stream.
+std::vector<std::string> events(const std::string& answer) {
+  std::string plain;
+  for (size_t at = answer.find("\r\n\r\n") + 4; at < answer.size();) {
+    const size_t line = answer.find("\r\n", at), n = std::stoul(answer.substr(at, line - at), nullptr, 16);
+    plain += answer.substr(line + 2, n);
+    at = line + 4 + n;
+  }
+  std::vector<std::string> out;
+  for (size_t at = 0, end; (end = plain.find("\n\n", at)) != plain.npos; at = end + 2) {
+    CHECK(plain.compare(at, 6, "data: ") == 0);
+    out.push_back(plain.substr(at + 6, end - at - 6));
+  }
+  return out;
+}
+
+}  // namespace
+
+TEST("json: quote can be read back") {
+  const std::string text = std::string("a\"b\\c\n\t\x01/", 9) + '\0' + "\xE0\xA4\xAE";
+  CHECK(Json::parse(quote(text)).string() == text);
+}
+
+TEST("sampler: greedy, top_k, top_p and the seed") {
+  const std::vector<float> logits = {1, 3, 2, 3, -5};
+  CHECK(Sampler({}).pick(logits) == 1);
+  const auto count = [&](Sampling s) {
+    std::map<int32_t, int> out;
+    Sampler sampler(s);
+    for (int i = 0; i < 20000; ++i) ++out[sampler.pick(logits)];
+    return out;
+  };
+  auto all = count({.temperature = 1, .seed = 1});
+  double total = 0;
+  for (const float l : logits) total += std::exp(l);
+  for (size_t i = 0; i < logits.size(); ++i) CHECK(std::abs(all[int32_t(i)] / 20000.0 - std::exp(logits[i]) / total) < 0.015);
+  CHECK(count({.temperature = 1, .top_k = 2, .seed = 2}).size() == 2);
+  CHECK(count({.temperature = 1, .top_p = 0.5f, .seed = 3}).size() == 2);  // the first two reach 0.84 together
+  CHECK(count({.temperature = 1, .top_p = 0, .seed = 4}).size() == 1);
+  CHECK(count({.temperature = 0.7f, .seed = 5}) == count({.temperature = 0.7f, .seed = 5}));
+  CHECK(count({.temperature = 0.7f, .seed = 5}) != count({.temperature = 0.7f, .seed = 6}));
+}
+
+TEST("text stream: stop texts and half characters are held back") {
+  const Tokenizer t(kDir + "/tokenizer.json");
+  const auto run = [&](const std::string& text, std::vector<std::string> stops) {
+    TextStream s(t, std::move(stops));
+    std::string out;
+    for (const char c : text) {  // one byte at a time is the hardest way
+      for (const int32_t id : std::vector<int32_t>{[&] { for (int32_t i = 0;; ++i) if (!t.is_special(i) && t.bytes(i) == std::string_view(&c, 1)) return i; }()}) out += s.add(id);
+      CHECK(out.find("STO") == out.npos || out.find("STOx") != out.npos);
+    }
+    return std::pair(out + s.finish(), s.stopped());
+  };
+  CHECK((run("one STOP two", {"STOP"}) == std::pair{std::string("one "), true}));
+  CHECK((run("one STOx", {"STOP"}) == std::pair{std::string("one STOx"), false}));
+  CHECK((run("aab", {"ab"}) == std::pair{std::string("a"), true}));
+  CHECK((run("a b c", {"c", " b"}) == std::pair{std::string("a"), true}));
+  CHECK((run("\xE0\xA4\xAE\xE0\xA4", {}) == std::pair{std::string("\xE0\xA4\xAE\xEF\xBF\xBD"), false}));
+}
+
+TEST("http: heads and body lengths") {
+  const HttpRequest r = parse_head("POST /a?b=c HTTP/1.1\r\nHost: x\r\nX-Thing:  hello \r\nContent-Length: 12");
+  CHECK(r.method == "POST" && r.path == "/a" && *r.header("x-thing") == "hello" && r.keep_alive() && body_length(r, 100) == 12);
+  const auto code = [](const std::string& head) {
+    try { const HttpRequest q = parse_head(head); return int(body_length(q, 100)) * 0; } catch (const HttpError& e) { return e.status; }
+  };
+  CHECK(code("GET / HTTP/1.1") == 0);
+  for (const char* bad : {"", "GET", "GET /", "GET  HTTP/1.1", "GET x HTTP/1.1", "G@T / HTTP/1.1", "GET / HTTP/1.1\r\nA B: c", "GET / HTTP/1.1\r\nA : c", "GET / HTTP/1.1\r\n c", "GET / HTTP/1.1\r\nA: b\nC: d",
+                          "POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1", "POST / HTTP/1.1\r\nContent-Length: -1", "POST / HTTP/1.1\r\nContent-Length: 1x", "POST / HTTP/1.1\r\nContent-Length:"}) CHECK(code(bad) == 400);
+  CHECK(code("GET / HTTP/2.0") == 505);
+  CHECK(code("POST / HTTP/1.1") == 411);
+  CHECK(code("POST / HTTP/1.1\r\nContent-Length: 101") == 413);
+  CHECK(code("POST / HTTP/1.1\r\nContent-Length: 99999999999999999999999") == 413);
+  CHECK(code("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5") == 501);
+}
+
+TEST("server: a completion is what the model says") {
+  TestServer s;
+  std::vector<int32_t> ids = s.tokenizer.encode("the train");
+  Cache cache(s.model.config(), 64);
+  TextStream text(s.tokenizer, {});
+  std::string want;
+  const size_t prompt = ids.size();
+  for (int i = 0; i < 10; ++i) {
+    const auto logits = s.model.next_logits(std::span(ids).subspan(cache.size()), cache);
+    ids.push_back(Sampler({}).pick(logits));
+    if (ids.back() == 2) break;
+    want += text.add(ids.back());
+  }
+  want += text.finish();
+  const std::string answer = ask(s, post(R"({"model":"tiny","prompt":"the train","max_tokens":10,"temperature":0})"));
+  CHECK(status(answer) == 200);
+  const Json j = body(answer);
+  CHECK(j["choices"].array()[0]["text"].string() == want);
+  CHECK(j["usage"]["prompt_tokens"].integer() == int64_t(prompt));
+
+  // The same as a stream, put together again.
+  const auto list = events(ask(s, post(R"({"prompt":"the train","max_tokens":10,"temperature":0,"stream":true,"stream_options":{"include_usage":true}})")));
+  CHECK(list.back() == "[DONE]");
+  std::string together;
+  for (size_t i = 0; i + 2 < list.size(); ++i) together += Json::parse(list[i])["choices"].array()[0]["text"].string();
+  CHECK(together == want);
+  CHECK(Json::parse(list[list.size() - 3])["choices"].array()[0]["finish_reason"].string() == j["choices"].array()[0]["finish_reason"].string());
+  CHECK(Json::parse(list[list.size() - 2])["usage"]["completion_tokens"].integer() == j["usage"]["completion_tokens"].integer());
+}
+
+TEST("server: chat, and two requests on one connection") {
+  TestServer s;
+  Client c(s);
+  for (int i = 0; i < 2; ++i) {
+    c.send(post(R"({"messages":[{"role":"user","content":[{"type":"text","text":"Hi"}]}],"max_tokens":3,"seed":7,"temperature":1})", "/v1/chat/completions", ""));
+    const std::string answer = c.until("}}");
+    CHECK(status(answer) == 200);
+    CHECK(body(answer)["choices"].array()[0]["message"]["role"].string() == "assistant");
+  }
+}
+
+TEST("server: what it cannot do is refused, with the reason") {
+  TestServer s;
+  const auto chat = [&](const std::string& b) { return status(ask(s, post(b, "/v1/chat/completions"))); };
+  for (const char* bad : {"", "[]", "{", "{}", R"({"messages":[]})", R"({"messages":"hi"})", R"({"messages":[{"role":"robot","content":"x"}]})", R"({"messages":[{"role":"user"}]})", R"({"messages":[{"role":"assistant","content":"x"}]})"}) CHECK(chat(bad) == 400);
+  for (const char* more : {R"("n":2)", R"("tools":[{}])", R"("temperature":3)", R"("temperature":"hot")", R"("top_p":-1)", R"("max_tokens":0)", R"("max_tokens":1.5)", R"("stop":[""])", R"("stop":["a","b","c","d","e"])", R"("stream":1)", R"("presence_penalty":1)", R"("logprobs":true)", R"("response_format":{"type":"json_object"})", R"("stream_options":{})"})
+    CHECK(chat(std::string(R"({"messages":[{"role":"user","content":"a"}],)") + more + "}") == 400);
+  CHECK(chat(R"({"messages":[{"role":"user","content":"a"}],"model":"gpt"})") == 404);
+  CHECK(chat(R"({"messages":[{"role":"user","content":")" + std::string(500, 'x') + R"("}]})") == 400);
+  CHECK(chat(R"({"messages":[{"role":"user","content":"a"}],"max_tokens":1,"n":1,"tools":[],"stop":null,"user":"me"})") == 200);
+  CHECK(status(ask(s, "GET /nothing HTTP/1.1\r\nConnection: close\r\n\r\n")) == 404);
+  CHECK(status(ask(s, "GET /v1/completions HTTP/1.1\r\nConnection: close\r\n\r\n")) == 405);
+  CHECK(status(ask(s, "POST /v1/completions HTTP/1.1\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")) == 415);
+  CHECK(status(ask(s, "POST /v1/completions HTTP/1.1\r\nContent-Length: 9999999\r\n\r\n")) == 413);
+  CHECK(status(ask(s, "GET / HTTP/1.1\r\nA: " + std::string(20000, 'a') + "\r\n\r\n")) == 431);
+  CHECK(status(ask(s, "hello\r\n\r\n")) == 400);
+}
+
+TEST("server: the key") {
+  TestServer s("secret");
+  const auto models = [&](const std::string& h) { return status(ask(s, "GET /v1/models HTTP/1.1\r\n" + h + "Connection: close\r\n\r\n")); };
+  CHECK(models("") == 401 && models("Authorization: Bearer secre\r\n") == 401 && models("Authorization: Bearer secrets\r\n") == 401 && models("Authorization: Bearer secret\r\n") == 200);
+  CHECK(status(ask(s, "GET /health HTTP/1.1\r\nConnection: close\r\n\r\n")) == 200);
+}
+
+TEST("server: a slow request is cut off") {
+  HttpServer::Limits limits;
+  limits.request = 100ms;
+  limits.idle = 100ms;
+  TestServer s("", 16, limits);
+  CHECK(status(ask(s, "GET / HTT")) == 408);
+  CHECK(ask(s, "").empty());
+}
+
+TEST("server: many clients at once, and some who leave") {
+  TestServer s("", 100);
+  std::atomic<int> good = 0;
+  std::vector<std::thread> clients;
+  for (int i = 0; i < 24; ++i)
+    clients.emplace_back([&, i] {
+      const std::string q = post(R"({"prompt":"a","max_tokens":20,"temperature":0,"stream":)" + std::string(i % 2 ? "true" : "false") + "}");
+      if (i % 3 == 0) { Client c(s); c.send(q); return; }  // hangs up at once
+      const std::string a = ask(s, q);
+      if (status(a) == 200 && (i % 2 == 0 || a.find("[DONE]") != a.npos)) ++good;
+    });
+  for (std::thread& t : clients) t.join();
+  CHECK(good == 16);
+}
+
+TEST("scheduler: queue, cancel and shutdown") {
+  ThreadPool pool(1);
+  const Model model(kDir, Format::kF32, pool);
+  auto scheduler = std::make_unique<Scheduler>(model, 64, 2);
+  CHECK_THROWS(scheduler->submit({{}, 1, {}}));
+  CHECK_THROWS(scheduler->submit({{1}, 64, {}}));
+  std::vector<std::shared_ptr<Job>> jobs;
+  for (int i = 0; i < 2000; ++i)  // much faster than the model
+    if (auto j = scheduler->submit({{1, 2, 3}, 60, {}})) jobs.push_back(std::move(j));
+  CHECK(jobs.size() >= 3 && jobs.size() < 2000);
+  for (const auto& j : jobs) j->cancel();
+  const auto last = scheduler->submit({{1, 2, 3}, 5, {}});  // cancelled ones take no place
+  CHECK(last != nullptr);
+  size_t tokens = 0;
+  Job::Next n;
+  while (!(n = last->next(10s)).end) ++tokens;
+  CHECK((*n.end == Job::End::kLength && tokens == 5) || *n.end == Job::End::kStop);
+  const auto open = scheduler->submit({{1, 2, 3}, 60, {}});
+  scheduler.reset();
+  do n = open->next(1s); while (!n.end);
+  CHECK(!open->next(1s).token);
+}

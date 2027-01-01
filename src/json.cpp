@@ -170,6 +170,21 @@ const Json& Json::operator[](std::string_view key) const {
   throw std::runtime_error("JSON: there is no \"" + std::string(key) + "\"");
 }
 
+std::string quote(std::string_view text) {
+  std::string out = "\"";
+  for (const char c : text) {
+    if (c == '"' || c == '\\') { out += '\\'; out += c; }
+    else if (c == '\n') out += "\\n";
+    else if (static_cast<unsigned char>(c) < 0x20) {
+      constexpr char kHex[] = "0123456789abcdef";
+      out += "\\u00";
+      out += kHex[c >> 4];
+      out += kHex[c & 15];
+    } else out += c;
+  }
+  return out + '"';
+}
+
 void Json::wrong_type(const char* wanted) { throw std::runtime_error(std::string("JSON: expected ") + wanted); }
 
 }  // namespace engine

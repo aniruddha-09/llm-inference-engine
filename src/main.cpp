@@ -1,7 +1,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -10,12 +13,15 @@
 #include <string>
 #include <thread>
 
+#include "api.h"
 #include "json.h"
 #include "kernels.h"
 #include "mapped_file.h"
+#include "http.h"
 #include "model.h"
+#include "scheduler.h"
+#include "text_stream.h"
 #include "tokenizer.h"
-#include "unicode.h"
 
 using namespace engine;
 
@@ -35,7 +41,15 @@ constexpr const char* kHelp =
       --file <file>         The text
       --tokens <n>          How much of it to read (default 8192)
       --out <file>          Also write one line for each token: the loss, and the best guess
+  serve      Answer over HTTP, in the way of the OpenAI API
+      --host <address>      Where to listen (default 127.0.0.1, which is only this computer)
+      --port <n>            (default 8080)
+      --context <n>         Most tokens of one conversation with its answer (default 4096)
+      --queue <n>           How many requests may wait (default 16)
+      --name <name>         What the model is called (default: the name of its folder)
+      If the variable ENGINE_API_KEY is set, every request needs that key
   tokenize   Read a JSON list of texts from stdin, print the token ids of each
+      --chat                The list has conversations instead of texts
   logits     Write the scores for every position as 32-bit floats
       --ids <1,2,3>         The tokens
       --out <file>          Where to write them
@@ -61,8 +75,8 @@ Options read_options(int argc, char** argv) {
   for (int i = 2; i < argc; ++i) {
     const std::string arg = argv[i];
     const auto one_of = [&](std::initializer_list<const char*> l) { return std::any_of(l.begin(), l.end(), [&](const char* s) { return arg == s; }); };
-    if (one_of({"--think", "--raw", "--no-cache"})) out.values[arg.substr(2)] = "";
-    else if (!one_of({"--model", "--prompt", "--system", "--max-tokens", "--ids", "--out", "--file", "--tokens", "--weights", "--threads"})) throw std::invalid_argument("unknown option " + arg);
+    if (one_of({"--think", "--raw", "--no-cache", "--chat"})) out.values[arg.substr(2)] = "";
+    else if (!one_of({"--model", "--prompt", "--system", "--max-tokens", "--ids", "--out", "--file", "--tokens", "--weights", "--threads", "--host", "--port", "--context", "--queue", "--name"})) throw std::invalid_argument("unknown option " + arg);
     else if (++i >= argc) throw std::invalid_argument(arg + " needs a value");
     else out.values[arg.substr(2)] = argv[i];
   }
@@ -100,13 +114,16 @@ int generate(const Options& o) {
   const Model& model = engine.model;
   std::fprintf(stderr, "Loaded in %.1f s: %.0f MB of weights, %zu threads, %s\n", seconds(start), static_cast<double>(model.bytes()) / 1e6, engine.pool.threads(), kernel_name());
 
-  std::vector<int32_t> ids = tokenizer.encode(o.has("raw") ? prompt : chat_prompt(prompt, o.get("system", ""), o.has("think")));
+  std::vector<Message> messages;
+  if (o.has("system")) messages.push_back({"system", o.get("system", "")});
+  messages.push_back({"user", prompt});
+  std::vector<int32_t> ids = o.has("raw") ? tokenizer.encode(prompt) : tokenizer.encode(chat_prompt(messages, o.has("think")));
   const Config& config = model.config();
   if (ids.size() > config.max_positions) throw std::invalid_argument("the prompt is longer than the model allows");
   Cache cache(config, std::min(ids.size() + static_cast<size_t>(most), config.max_positions));
   const bool again = o.has("no-cache");
   const size_t prompt_size = ids.size();
-  std::string waiting;  // the first bytes of a character whose end is still to come
+  TextStream stream(tokenizer, {});
   double reading = 0, writing = 0;
   int made = 0;
   while (made < most) {
@@ -117,18 +134,45 @@ int generate(const Options& o) {
     (made++ ? writing : reading) += seconds(begin);
     if (std::find(config.stop_ids.begin(), config.stop_ids.end(), next) != config.stop_ids.end()) break;
     ids.push_back(next);
-    if (!tokenizer.is_special(next)) {
-      waiting += tokenizer.bytes(next);
-      const size_t ready = waiting.size() - incomplete_tail(waiting);
-      std::cout << clean_utf8(std::string_view(waiting).substr(0, ready)) << std::flush;
-      waiting.erase(0, ready);
-    }
+    std::cout << stream.add(next) << std::flush;
     if (ids.size() > cache.capacity()) break;  // the model cannot look further back
   }
-  std::cout << clean_utf8(waiting) << std::endl;
+  std::cout << stream.finish() << std::endl;
   std::fprintf(stderr, "Prompt: %zu tokens, first token after %.2f s\n", prompt_size, reading);
   if (made > 1) std::fprintf(stderr, "Then: %d tokens in %.2f s, %.2f tokens per second\n", made - 1, writing, (made - 1) / std::max(writing, 1e-9));
   std::fprintf(stderr, "Cache: %.1f MB\n", static_cast<double>(cache.bytes()) / 1e6);
+  return 0;
+}
+
+int serve(const Options& o) {
+  // The signals must be blocked before any thread starts, so that only sigwait() gets them.
+  sigset_t signals;
+  sigemptyset(&signals);
+  sigaddset(&signals, SIGINT);
+  sigaddset(&signals, SIGTERM);
+  pthread_sigmask(SIG_BLOCK, &signals, nullptr);
+
+  const std::string dir = o.need("model"), host = o.get("host", "127.0.0.1");
+  const int port = whole_number(o.get("port", "8080"));
+  if (port > 65535) throw std::invalid_argument("--port must be at most 65535");
+  const Tokenizer tokenizer(dir + "/tokenizer.json");
+  const Engine engine(o);
+  const Config& config = engine.model.config();
+  const char* key = std::getenv("ENGINE_API_KEY");
+  const auto folder = std::filesystem::weakly_canonical(dir).filename().string();
+  Scheduler scheduler(engine.model, std::min(size_t(whole_number(o.get("context", "4096"))), config.max_positions), size_t(whole_number(o.get("queue", "16"))));
+  Api api(tokenizer, scheduler, {.model_name = o.get("name", folder), .key = key ? key : "", .defaults = config.sampling});
+  HttpServer server(host, static_cast<uint16_t>(port), {}, [&](const HttpRequest& request, HttpReply& reply) {
+    const auto start = std::chrono::steady_clock::now();
+    api.handle(request, reply);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    std::fprintf(stderr, "%s %s %d %.0f ms\n", request.method.c_str(), request.path.c_str(), reply.status(), ms);
+  });
+  std::fprintf(stderr, "Serving %s on http://%s:%u/v1 (%zu threads, %s%s)\n", o.get("name", folder).c_str(), host.c_str(), server.port(), engine.pool.threads(), kernel_name(), key && *key ? ", with a key" : "");
+  int signal = 0;
+  sigwait(&signals, &signal);
+  std::fprintf(stderr, "Stopping\n");
+  server.stop();
   return 0;
 }
 
@@ -138,7 +182,15 @@ int tokenize(const Options& o) {
   const Json texts = Json::parse(in);
   for (const Json& text : texts.array()) {
     const char* gap = "";
-    for (const int32_t id : tokenizer.encode(text.string())) { std::cout << gap << id; gap = " "; }
+    std::vector<int32_t> ids;
+    if (o.has("chat")) {
+      std::vector<Message> messages;
+      for (const Json& m : text.array()) messages.push_back({m["role"].string(), m["content"].string()});
+      ids = tokenizer.encode(chat_prompt(messages, o.has("think")));
+    } else {
+      ids = tokenizer.encode(text.string());
+    }
+    for (const int32_t id : ids) { std::cout << gap << id; gap = " "; }
     std::cout << '\n';
   }
   return 0;
@@ -204,6 +256,7 @@ int main(int argc, char** argv) {
   const std::string command = argc > 1 ? argv[1] : "";
   try {
     if (command == "generate") return generate(read_options(argc, argv));
+    if (command == "serve") return serve(read_options(argc, argv));
     if (command == "tokenize") return tokenize(read_options(argc, argv));
     if (command == "score") return score(read_options(argc, argv));
     if (command == "logits") return logits(read_options(argc, argv));

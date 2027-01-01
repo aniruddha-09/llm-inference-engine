@@ -13,8 +13,8 @@ set(ENGINE_ARCH "native" CACHE STRING "Processor to build for, as in -march. nat
 set(ENGINE_SANITIZE "" CACHE STRING "address,undefined or thread")
 
 add_library(engine STATIC
-  src/cache.cpp src/json.cpp src/kernels.cpp src/mapped_file.cpp src/matrix.cpp src/model.cpp
-  src/ops.cpp src/safetensors.cpp src/thread_pool.cpp src/tokenizer.cpp src/unicode.cpp)
+  src/api.cpp src/cache.cpp src/http.cpp src/json.cpp src/kernels.cpp src/mapped_file.cpp src/matrix.cpp src/model.cpp
+  src/ops.cpp src/safetensors.cpp src/sampler.cpp src/scheduler.cpp src/text_stream.cpp src/thread_pool.cpp src/tokenizer.cpp src/unicode.cpp)
 find_package(Threads REQUIRED)
 # Without this the compiler keeps loops with a limit in them narrow, in case somebody watches for floating point traps.
 set_source_files_properties(src/kernels.cpp PROPERTIES COMPILE_OPTIONS "-fno-trapping-math;-fno-math-errno")
@@ -35,7 +35,7 @@ target_link_libraries(llm-engine PRIVATE engine)
 enable_testing()
 add_executable(engine_tests
   tests/main.cpp tests/test_json.cpp tests/test_matrix.cpp tests/test_safetensors.cpp
-  tests/test_tokenizer.cpp tests/test_model.cpp)
+  tests/test_server.cpp tests/test_tokenizer.cpp tests/test_model.cpp)
 target_link_libraries(engine_tests PRIVATE engine)
 target_compile_definitions(engine_tests PRIVATE TEST_DATA="${CMAKE_SOURCE_DIR}/tests/data")
 add_test(NAME engine_tests COMMAND engine_tests)
