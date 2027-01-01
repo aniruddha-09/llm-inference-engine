@@ -11,8 +11,8 @@ The goal is a server that answers many users at once on one small GPU. It is bui
 | 3 | SIMD, threads, 8-bit and 4-bit weights | Done |
 | 4 | Streaming server with an OpenAI-style API | Done |
 | 5 | Continuous batching | Done |
-| 6 | Paged cache memory, shared prompts, eviction | Next |
-| 7 | CUDA and speculative decoding | |
+| 6 | Paged cache memory, shared prompts, eviction | Done |
+| 7 | CUDA and speculative decoding | Next |
 | 8 | Load tests against llama.cpp and vLLM | |
 
 ## Is it correct?
@@ -37,7 +37,7 @@ On 4 cores of a 2.1 GHz Xeon, for a 150-token answer:
 | q8 (default) | 671 MB | 38.3 | 2.8 s |
 | q4 | 451 MB | 49.3 | 3.5 s |
 
-How it got here, for a 30-token answer: 0.69 tokens per second when the whole text was read again for every token, 4.45 with the cache, and 38.1 with 4 threads, SIMD and 8-bit weights. The cache costs 0.23 MB for each token of text.
+How it got here, for a 30-token answer: 0.69 tokens per second when the whole text was read again for every token, 4.45 with the cache, and 38.1 with 4 threads, SIMD and 8-bit weights.
 
 ## What do smaller weights cost?
 
@@ -83,7 +83,7 @@ for part in client.chat.completions.create(model="qwen3-0.6b", messages=[{"role"
     print(part.choices[0].delta.content or "", end="", flush=True)
 ```
 
-- **Paths:** `/v1/chat/completions`, `/v1/completions`, `/v1/models` and `/health`.
+- **Paths:** `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/stats` and `/health`.
 - **Settings:** `stream`, `max_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `stop` and `stream_options`. To let the model think first, send `"chat_template_kwargs": {"enable_thinking": true}`. What the engine cannot do, such as tools or `n` above 1, is refused with a reason and not ignored.
 - **Cancel:** when a client hangs up, its answer stops and the next one starts.
 - **Limits:** it listens on your own computer only, unless you set `--host`. Before you do that, set a key in the variable `ENGINE_API_KEY`. There is no HTTPS, so put a proxy in front of it on the internet. Headers, bodies, connections, waiting requests and the time for a request are all limited.
@@ -114,7 +114,28 @@ The harder case is a prompt of 1,384 tokens that arrives while others are there:
 
 **An answer never depends on who else is there.** The scores are the same to the last bit, and the tests check that with 40 requests that come, go and are cancelled in the middle.
 
-What is still missing: each request has room for its longest possible answer set aside, up to 0.47 GB. Memory is only used once it is written to, but eight long conversations can need 3.8 GB. Stage 6 shares it properly.
+### Memory
+
+What the model remembers of a text costs 0.23 MB for each token. It is kept in blocks of 16 tokens, and a request only gets a block when it needs one. All blocks together take 1 GB at most (`--cache-mb`), however many people are there.
+
+**Texts that begin the same share their blocks.** That is the case for everybody who uses the same instructions, and for each new question in a chat. Blocks nobody uses stay, in case the text comes back, and the one that was used longest ago makes room first. Eight clients at the same moment, each with the same 640 tokens of instructions and a question of their own:
+
+| | First word, median | Tokens per second |
+|---|---|---|
+| Without sharing (`--no-sharing`) | 29.7 s | 6.9 |
+| With sharing, nobody was there before | 4.6 s | 35.1 |
+| With sharing, when the instructions are known | 1.0 s | 63.2 |
+
+**When memory runs out, the newest request steps back** and the others go on. Later it reads its text again and continues where it was. Here eight clients need about 1,150 tokens of memory in the end:
+
+| Memory | Tokens per second | Times a request stepped back |
+|---|---|---|
+| Enough | 104.1 | 0 |
+| For 592 tokens | 69.3 | 4 |
+
+All answers were the same in every one of these runs. `/stats` shows the blocks, the tokens that were saved, and how often a request stepped back.
+
+Somebody who can measure time exactly could find out whether others have sent a certain text before, because then the answer starts sooner. If people who use the server should not know that about each other, turn it off with `--no-sharing`.
 
 ## Tests
 
@@ -140,7 +161,7 @@ python3 tools/check_server.py && python3 tools/load_test.py --clients 8
 2. `safetensors.cpp` maps the model file into memory and checks every offset before it is used.
 3. `model.cpp` looks up a vector for each token and sends it through 28 layers. In each one, attention lets tokens look at the ones before them, and a feed-forward part works on each token alone.
 4. The last vector is compared with every token in the vocabulary. The best one is the next token, and it starts again.
-5. `cache.cpp` keeps the keys and values that attention made for every token, so only the new token goes through the layers.
+5. `cache.cpp` keeps the keys and values that attention made for every token, so only the new token goes through the layers. It hands them out in blocks that texts can share.
 6. `matrix.cpp` packs weights into blocks of 32 numbers that share one scale. `kernels.cpp` multiplies them with AVX2 or VNNI instructions, or in plain C++ where there are none.
 7. `thread_pool.cpp` splits each matrix over all cores. The result is the same to the last bit, whatever the number of threads.
 8. `http.cpp` has one thread for each connection, and `api.cpp` turns JSON into tokens and back. `scheduler.cpp` owns the one thread that uses the model, and decides in every step who reads and who writes. Tokens wait in a queue for each request, so a slow client never holds up the model.
