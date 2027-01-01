@@ -4,6 +4,8 @@
 #include <string>
 #include <vector>
 
+#include "cache.h"
+
 namespace engine {
 
 struct Config {
@@ -19,25 +21,26 @@ struct Config {
   static Config load(const std::string& dir);
 };
 
-// Qwen3, in 32-bit floats. This is the plain version: every call works through the
-// whole text again. It is what the faster versions are checked against.
+// Qwen3, in 32-bit floats. The model itself never changes, so one can serve many caches.
 class Model {
  public:
   explicit Model(const std::string& dir);
   const Config& config() const { return config_; }
 
-  // Scores for the token after the last one, one for each token of the vocabulary.
-  std::vector<float> next_logits(std::span<const int32_t> ids) const;
-  // The same for every position, one row after another.
-  std::vector<float> all_logits(std::span<const int32_t> ids) const;
+  // Reads tokens that follow the ones in the cache, and adds them to it. Returns the scores
+  // for the token after the last one, one for each token of the vocabulary.
+  // If the tokens are refused, the cache stays as it was.
+  std::vector<float> next_logits(std::span<const int32_t> ids, Cache& cache) const;
+  // The same for every new position, one row after another.
+  std::vector<float> all_logits(std::span<const int32_t> ids, Cache& cache) const;
 
  private:
   struct Layer {
     std::vector<float> attention_norm, q, k, v, o, q_norm, k_norm;
     std::vector<float> mlp_norm, gate, up, down;
   };
-  std::vector<float> hidden_states(std::span<const int32_t> ids) const;
-  void attention(const Layer& layer, std::vector<float>& x, size_t count) const;
+  std::vector<float> hidden_states(std::span<const int32_t> ids, Cache& cache) const;
+  void attention(size_t index, std::vector<float>& x, size_t count, Cache& cache) const;
   void feed_forward(const Layer& layer, std::vector<float>& x, size_t count) const;
   void rotate(std::span<float> head, size_t position) const;
 

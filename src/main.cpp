@@ -25,6 +25,7 @@ constexpr const char* kHelp =
       --system <text>       Instructions that come first
       --max-tokens <n>      Stop after this many tokens (default 64)
       --think               Let the model think before it answers
+      --no-cache            Read the whole text again for every token, to compare
       --raw                 Continue the text as it is, without the chat format
   tokenize   Read a JSON list of texts from stdin, print the token ids of each
   logits     Write the scores for every position as 32-bit floats
@@ -48,7 +49,7 @@ Options read_options(int argc, char** argv) {
   for (int i = 2; i < argc; ++i) {
     const std::string arg = argv[i];
     const auto one_of = [&](std::initializer_list<const char*> l) { return std::any_of(l.begin(), l.end(), [&](const char* s) { return arg == s; }); };
-    if (one_of({"--think", "--raw"})) out.values[arg.substr(2)] = "";
+    if (one_of({"--think", "--raw", "--no-cache"})) out.values[arg.substr(2)] = "";
     else if (!one_of({"--model", "--prompt", "--system", "--max-tokens", "--ids", "--out"})) throw std::invalid_argument("unknown option " + arg);
     else if (++i >= argc) throw std::invalid_argument(arg + " needs a value");
     else out.values[arg.substr(2)] = argv[i];
@@ -75,25 +76,34 @@ int generate(const Options& o) {
   std::fprintf(stderr, "Loaded in %.1f s\n", seconds(start));
 
   std::vector<int32_t> ids = tokenizer.encode(o.has("raw") ? prompt : chat_prompt(prompt, o.get("system", ""), o.has("think")));
-  const auto& stops = model.config().stop_ids;
-  const auto begin = Clock::now();
+  const Config& config = model.config();
+  if (ids.size() > config.max_positions) throw std::invalid_argument("the prompt is longer than the model allows");
+  Cache cache(config, std::min(ids.size() + static_cast<size_t>(most), config.max_positions));
+  const bool again = o.has("no-cache");
+  const size_t prompt_size = ids.size();
   std::string waiting;  // the first bytes of a character whose end is still to come
+  double reading = 0, writing = 0;
   int made = 0;
   while (made < most) {
-    const std::vector<float> logits = model.next_logits(ids);
+    const auto begin = Clock::now();
+    if (again) cache.truncate(0);
+    const std::vector<float> logits = model.next_logits(std::span(ids).subspan(cache.size()), cache);
     const int32_t next = static_cast<int32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
-    ++made;
-    if (std::find(stops.begin(), stops.end(), next) != stops.end()) break;
+    (made++ ? writing : reading) += seconds(begin);
+    if (std::find(config.stop_ids.begin(), config.stop_ids.end(), next) != config.stop_ids.end()) break;
     ids.push_back(next);
-    if (tokenizer.is_special(next)) continue;
-    waiting += tokenizer.bytes(next);
-    const size_t ready = waiting.size() - incomplete_tail(waiting);
-    std::cout << waiting.substr(0, ready) << std::flush;
-    waiting.erase(0, ready);
+    if (!tokenizer.is_special(next)) {
+      waiting += tokenizer.bytes(next);
+      const size_t ready = waiting.size() - incomplete_tail(waiting);
+      std::cout << clean_utf8(std::string_view(waiting).substr(0, ready)) << std::flush;
+      waiting.erase(0, ready);
+    }
+    if (ids.size() > cache.capacity()) break;  // the model cannot look further back
   }
-  std::cout << waiting << std::endl;
-  const double took = seconds(begin);
-  std::fprintf(stderr, "%d tokens in %.1f s, %.2f tokens per second\n", made, took, made / std::max(took, 1e-9));
+  std::cout << clean_utf8(waiting) << std::endl;
+  std::fprintf(stderr, "Prompt: %zu tokens, first token after %.2f s\n", prompt_size, reading);
+  if (made > 1) std::fprintf(stderr, "Then: %d tokens in %.2f s, %.2f tokens per second\n", made - 1, writing, (made - 1) / std::max(writing, 1e-9));
+  std::fprintf(stderr, "Cache: %.1f MB\n", static_cast<double>(cache.bytes()) / 1e6);
   return 0;
 }
 
@@ -118,7 +128,9 @@ int logits(const Options& o) {
     from = to + 1;
   }
   const std::string& path = o.need("out");
-  const std::vector<float> out = Model(o.need("model")).all_logits(ids);
+  const Model model(o.need("model"));
+  Cache cache(model.config(), ids.size());
+  const std::vector<float> out = model.all_logits(ids, cache);
   std::ofstream file(path, std::ios::binary);
   file.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size() * sizeof(float)));
   file.close();

@@ -8,6 +8,15 @@
 
 using namespace engine;
 
+namespace {
+
+std::vector<float> read(const Model& model, const std::vector<int32_t>& ids) {
+  Cache cache(model.config(), ids.size());
+  return model.all_logits(ids, cache);
+}
+
+}  // namespace
+
 TEST("ops: dot, matmul, softmax") {
   std::vector<float> a(37), b(37);
   float want = 0;
@@ -31,30 +40,77 @@ TEST("model: the same scores as the reference") {
     const Json expected = Json::parse(file.text());
     std::vector<int32_t> ids;
     for (const Json& id : expected["ids"].array()) ids.push_back(static_cast<int32_t>(id.integer()));
-    const std::vector<float> got = model.all_logits(ids);
+    const std::vector<float> got = read(model, ids);
     const auto& want = expected["logits"].array();
     CHECK(got.size() == want.size());
     double worst = 0;
     for (size_t i = 0; i < got.size(); ++i) worst = std::max(worst, std::abs(got[i] - want[i].number()));
     if (!(worst < 2e-5)) fail_test(__FILE__, __LINE__, dir + " is off by " + std::to_string(worst));
 
-    const std::vector<float> last = model.next_logits(ids);
+    Cache cache(model.config(), ids.size());
+    const std::vector<float> last = model.next_logits(ids, cache);
     CHECK(std::equal(last.begin(), last.end(), got.end() - std::ptrdiff_t(last.size())));
   }
 }
 
 TEST("model: a later token changes nothing before it") {
   const Model model(TEST_DATA "/tiny");
-  const std::vector<float> a = model.all_logits(std::vector<int32_t>{1, 2, 3, 4}), b = model.all_logits(std::vector<int32_t>{1, 2, 3, 9});
+  const std::vector<float> a = read(model, {1, 2, 3, 4}), b = read(model, {1, 2, 3, 9});
   const auto three = std::ptrdiff_t(3 * model.config().vocab);
   CHECK(std::equal(a.begin(), a.begin() + three, b.begin()));
   CHECK(!std::equal(a.begin() + three, a.end(), b.begin() + three));
 }
 
-TEST("model: impossible input is refused") {
+TEST("cache: the same scores, however the text is cut up") {
   const Model model(TEST_DATA "/tiny");
-  CHECK_THROWS(model.next_logits(std::vector<int32_t>{}));
-  CHECK_THROWS(model.next_logits(std::vector<int32_t>{-1}));
-  CHECK_THROWS(model.next_logits(std::vector<int32_t>{int32_t(model.config().vocab)}));
-  CHECK_THROWS(model.next_logits(std::vector<int32_t>(model.config().max_positions + 1, 1)));
+  const std::vector<int32_t> ids = {5, 300, 17, 17, 42, 9, 128, 77, 5, 5, 201, 3};
+  const std::vector<float> whole = read(model, ids);
+  for (const std::vector<size_t>& cuts : std::vector<std::vector<size_t>>{{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}, {7, 5}, {1, 11}, {4, 1, 1, 6}}) {
+    Cache cache(model.config(), 20);
+    std::vector<float> got;
+    for (const size_t n : cuts) {
+      const std::vector<float> part = model.all_logits(std::span(ids).subspan(cache.size(), n), cache);
+      got.insert(got.end(), part.begin(), part.end());
+    }
+    CHECK(cache.size() == ids.size());
+    CHECK(got == whole);  // to the last bit
+  }
+}
+
+TEST("cache: what was forgotten leaves no trace") {
+  const Model model(TEST_DATA "/tiny");
+  Cache cache(model.config(), 8);
+  (void)model.all_logits(std::vector<int32_t>{1, 2, 3, 50, 60, 70}, cache);
+  cache.truncate(3);
+  const std::vector<float> got = model.next_logits(std::vector<int32_t>{4}, cache), want = read(model, {1, 2, 3, 4});
+  CHECK(std::equal(got.begin(), got.end(), want.end() - std::ptrdiff_t(got.size())));
+  CHECK_THROWS(cache.truncate(5));
+}
+
+TEST("cache: two texts do not touch each other") {
+  const Model model(TEST_DATA "/tiny");
+  Cache a(model.config(), 4), b(model.config(), 6);
+  std::vector<float> from_a, from_b;
+  for (const int32_t id : {1, 2, 3, 4}) {
+    from_a = model.next_logits(std::vector<int32_t>{id}, a);
+    from_b = model.next_logits(std::vector<int32_t>{id + 100}, b);
+  }
+  Cache c(model.config(), 4), d(model.config(), 4);
+  CHECK(from_a == model.next_logits(std::vector<int32_t>{1, 2, 3, 4}, c));
+  CHECK(from_b == model.next_logits(std::vector<int32_t>{101, 102, 103, 104}, d));
+}
+
+TEST("model: impossible input is refused, and the cache stays as it was") {
+  const Model model(TEST_DATA "/tiny");
+  Cache cache(model.config(), 4);
+  (void)model.next_logits(std::vector<int32_t>{1, 2}, cache);
+  for (const std::vector<int32_t>& bad : std::vector<std::vector<int32_t>>{{}, {-1}, {3, int32_t(model.config().vocab)}, {1, 2, 3}}) CHECK_THROWS(model.next_logits(bad, cache));
+  CHECK(cache.size() == 2);
+  CHECK(model.next_logits(std::vector<int32_t>{3, 4}, cache).size() == model.config().vocab);
+  CHECK_THROWS(Cache(model.config(), 0));
+  CHECK_THROWS(Cache(model.config(), model.config().max_positions + 1));
+  Config other = model.config();
+  other.layers = 1;
+  Cache wrong(other, 4);
+  CHECK_THROWS(model.next_logits(std::vector<int32_t>{1}, wrong));
 }

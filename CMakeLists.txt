@@ -13,7 +13,7 @@ option(ENGINE_NATIVE "Use every instruction set of this machine" ON)
 option(ENGINE_SANITIZE "Build with address and undefined behaviour sanitizers" OFF)
 
 add_library(engine STATIC
-  src/json.cpp src/mapped_file.cpp src/model.cpp src/ops.cpp
+  src/cache.cpp src/json.cpp src/mapped_file.cpp src/model.cpp src/ops.cpp
   src/safetensors.cpp src/tokenizer.cpp src/unicode.cpp)
 target_include_directories(engine PUBLIC src)
 target_compile_options(engine PUBLIC -Wall -Wextra -Wshadow -Wconversion -Wno-sign-conversion)

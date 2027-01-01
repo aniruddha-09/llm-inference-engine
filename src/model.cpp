@@ -108,10 +108,11 @@ void Model::rotate(std::span<float> head, size_t position) const {
   }
 }
 
-void Model::attention(const Layer& layer, std::vector<float>& x, size_t count) const {
+void Model::attention(size_t index, std::vector<float>& x, size_t count, Cache& cache) const {
   const Config& c = config_;
-  const size_t d = c.head_dim, qn = c.heads * d, kn = c.kv_heads * d, share = c.heads / c.kv_heads;
-  std::vector<float> h = x, q(count * qn), k(count * kn), v(count * kn), joined(count * qn), scores(count);
+  const Layer& layer = layers_[index];
+  const size_t d = c.head_dim, qn = c.heads * d, kn = c.kv_heads * d, share = c.heads / c.kv_heads, past = cache.size();
+  std::vector<float> h = x, q(count * qn), k(count * kn), v(count * kn), joined(count * qn), scores(past + count);
   for (size_t t = 0; t < count; ++t) rms_norm({&h[t * c.hidden], c.hidden}, layer.attention_norm, c.norm_eps);
   matmul(layer.q.data(), qn, c.hidden, h.data(), count, q.data());
   matmul(layer.k.data(), kn, c.hidden, h.data(), count, k.data());
@@ -120,25 +121,30 @@ void Model::attention(const Layer& layer, std::vector<float>& x, size_t count) c
     for (size_t i = 0; i < count * heads; ++i) {
       const std::span<float> head(&m[i * d], d);
       rms_norm(head, norm, c.norm_eps);
-      rotate(head, i / heads);
+      rotate(head, past + i / heads);
     }
   };
   prepare(q, c.heads, layer.q_norm);
   prepare(k, c.kv_heads, layer.k_norm);
+  for (size_t t = 0; t < count; ++t)
+    for (size_t i = 0; i < c.kv_heads; ++i) {
+      std::copy_n(&k[t * kn + i * d], d, cache.keys(index, i, past + t));
+      std::copy_n(&v[t * kn + i * d], d, cache.values(index, i, past + t));
+    }
 
   const float scale = 1.0f / std::sqrt(static_cast<float>(d));
-  for (size_t t = 0; t < count; ++t)
-    for (size_t i = 0; i < c.heads; ++i) {
+  for (size_t i = 0; i < c.heads; ++i) {
+    const float *keys = cache.keys(index, i / share, 0), *values = cache.values(index, i / share, 0);  // several query heads look at the same ones
+    for (size_t t = 0; t < count; ++t) {
       const float* query = &q[t * qn + i * d];
       float* out = &joined[t * qn + i * d];
-      const size_t from = i / share * d;  // several query heads look at the same keys and values
-      for (size_t s = 0; s <= t; ++s) scores[s] = dot(query, &k[s * kn + from], d) * scale;
-      softmax({scores.data(), t + 1});
-      for (size_t s = 0; s <= t; ++s) {
-        const float* value = &v[s * kn + from];
-        for (size_t j = 0; j < d; ++j) out[j] += scores[s] * value[j];
-      }
+      const size_t seen = past + t + 1;  // itself and everything before it
+      for (size_t s = 0; s < seen; ++s) scores[s] = dot(query, keys + s * d, d) * scale;
+      softmax({scores.data(), seen});
+      for (size_t s = 0; s < seen; ++s)
+        for (size_t j = 0; j < d; ++j) out[j] += scores[s] * values[s * d + j];
     }
+  }
   matmul(layer.o.data(), c.hidden, qn, joined.data(), count, h.data());
   for (size_t i = 0; i < x.size(); ++i) x[i] += h[i];
 }
@@ -154,10 +160,11 @@ void Model::feed_forward(const Layer& layer, std::vector<float>& x, size_t count
   for (size_t i = 0; i < x.size(); ++i) x[i] += h[i];
 }
 
-std::vector<float> Model::hidden_states(std::span<const int32_t> ids) const {
+std::vector<float> Model::hidden_states(std::span<const int32_t> ids, Cache& cache) const {
   const Config& c = config_;
   if (ids.empty()) throw std::invalid_argument("there are no tokens");
-  if (ids.size() > c.max_positions) throw std::invalid_argument("the text is longer than the model allows");
+  if (!cache.fits(c)) throw std::invalid_argument("the cache belongs to another model");
+  if (ids.size() > cache.capacity() - cache.size()) throw std::invalid_argument("the text does not fit into the cache");
   std::vector<float> x;
   x.reserve(ids.size() * c.hidden);
   for (const int32_t id : ids) {
@@ -165,23 +172,24 @@ std::vector<float> Model::hidden_states(std::span<const int32_t> ids) const {
     const auto row = embeddings_.begin() + static_cast<std::ptrdiff_t>(size_t(id) * c.hidden);
     x.insert(x.end(), row, row + static_cast<std::ptrdiff_t>(c.hidden));
   }
-  for (const Layer& layer : layers_) {
-    attention(layer, x, ids.size());
-    feed_forward(layer, x, ids.size());
+  for (size_t i = 0; i < c.layers; ++i) {
+    attention(i, x, ids.size(), cache);
+    feed_forward(layers_[i], x, ids.size());
   }
+  cache.size_ += ids.size();
   for (size_t t = 0; t < ids.size(); ++t) rms_norm({&x[t * c.hidden], c.hidden}, norm_, c.norm_eps);
   return x;
 }
 
-std::vector<float> Model::next_logits(std::span<const int32_t> ids) const {
-  const std::vector<float> x = hidden_states(ids);
+std::vector<float> Model::next_logits(std::span<const int32_t> ids, Cache& cache) const {
+  const std::vector<float> x = hidden_states(ids, cache);
   std::vector<float> out(config_.vocab);
   matmul((output_.empty() ? embeddings_ : output_).data(), config_.vocab, config_.hidden, &x[(ids.size() - 1) * config_.hidden], 1, out.data());
   return out;
 }
 
-std::vector<float> Model::all_logits(std::span<const int32_t> ids) const {
-  const std::vector<float> x = hidden_states(ids);
+std::vector<float> Model::all_logits(std::span<const int32_t> ids, Cache& cache) const {
+  const std::vector<float> x = hidden_states(ids, cache);
   std::vector<float> out(ids.size() * config_.vocab);
   matmul((output_.empty() ? embeddings_ : output_).data(), config_.vocab, config_.hidden, x.data(), ids.size(), out.data());
   return out;
