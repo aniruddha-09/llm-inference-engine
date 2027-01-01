@@ -1,6 +1,6 @@
 # LLM inference engine
 
-Runs [Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B), written from scratch in C++20. The engine uses no PyTorch, no llama.cpp and no other library: the model file reader, the tokenizer and every step of the model are in `src/`.
+Runs [Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B), written from scratch in C++20. The engine uses no PyTorch, no llama.cpp and no other library: the model file reader, the tokenizer, the HTTP server and every step of the model are in `src/`.
 
 The goal is a server that answers many users at once on one small GPU. It is built in stages, and each stage is checked against the one before it.
 
@@ -9,8 +9,8 @@ The goal is a server that answers many users at once on one small GPU. It is bui
 | 1 | Weights, tokenizer and a correct forward pass | Done |
 | 2 | KV cache, so that old tokens are not computed again | Done |
 | 3 | SIMD, threads, 8-bit and 4-bit weights | Done |
-| 4 | Streaming server with an OpenAI-style API | Next |
-| 5 | Continuous batching | |
+| 4 | Streaming server with an OpenAI-style API | Done |
+| 5 | Continuous batching | Next |
 | 6 | Paged cache memory, shared prompts, eviction | |
 | 7 | CUDA and speculative decoding | |
 | 8 | Load tests against llama.cpp and vLLM | |
@@ -67,6 +67,30 @@ mkdir -p models/qwen3-0.6b && cd models/qwen3-0.6b && for f in config.json gener
 build/llm-engine generate --model models/qwen3-0.6b --prompt "What is the capital of India?"
 ```
 
+## The server
+
+```bash
+build/llm-engine serve --model models/qwen3-0.6b
+```
+
+Programs that use the OpenAI API can use this instead. Only the address changes:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="none")
+for part in client.chat.completions.create(model="qwen3-0.6b", messages=[{"role": "user", "content": "Hi"}], stream=True):
+    print(part.choices[0].delta.content or "", end="", flush=True)
+```
+
+- **Paths:** `/v1/chat/completions`, `/v1/completions`, `/v1/models` and `/health`.
+- **Settings:** `stream`, `max_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `stop` and `stream_options`. To let the model think first, send `"chat_template_kwargs": {"enable_thinking": true}`. What the engine cannot do, such as tools or `n` above 1, is refused with a reason and not ignored.
+- **Cancel:** when a client hangs up, its answer stops and the next one starts.
+- **Limits:** it listens on your own computer only, unless you set `--host`. Before you do that, set a key in the variable `ENGINE_API_KEY`. There is no HTTPS, so put a proxy in front of it on the internet. Headers, bodies, connections, waiting requests and the time for a request are all limited.
+- **Safety:** text in a message can never act as a special token, so nobody can end their own message and write one for the system.
+
+For now it answers one request at a time, and the others wait in line. That changes in stage 5.
+
 ## Tests
 
 ```bash
@@ -79,6 +103,12 @@ They need no download. Two tiny models with random weights are in `tests/data`, 
 pip install -r tools/requirements.txt && python3 tools/compare.py --model models/qwen3-0.6b
 ```
 
+To check a running server with OpenAI's own client:
+
+```bash
+python3 tools/check_server.py
+```
+
 ## How it works
 
 1. `tokenizer.cpp` cuts the text into words and joins bytes into tokens, always the pair that was learned first.
@@ -88,3 +118,4 @@ pip install -r tools/requirements.txt && python3 tools/compare.py --model models
 5. `cache.cpp` keeps the keys and values that attention made for every token, so only the new token goes through the layers.
 6. `matrix.cpp` packs weights into blocks of 32 numbers that share one scale. `kernels.cpp` multiplies them with AVX2 or VNNI instructions, or in plain C++ where there are none.
 7. `thread_pool.cpp` splits each matrix over all cores. The result is the same to the last bit, whatever the number of threads.
+8. `http.cpp` has one thread for each connection, and `api.cpp` turns JSON into tokens and back. `scheduler.cpp` owns the one thread that uses the model. Tokens wait in a queue for each request, so a slow client never holds up the model.
