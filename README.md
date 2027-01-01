@@ -8,8 +8,8 @@ The goal is a server that answers many users at once on one small GPU. It is bui
 |---|---|---|
 | 1 | Weights, tokenizer and a correct forward pass | Done |
 | 2 | KV cache, so that old tokens are not computed again | Done |
-| 3 | SIMD, threads, 8-bit and 4-bit weights | Next |
-| 4 | Streaming server with an OpenAI-style API | |
+| 3 | SIMD, threads, 8-bit and 4-bit weights | Done |
+| 4 | Streaming server with an OpenAI-style API | Next |
 | 5 | Continuous batching | |
 | 6 | Paged cache memory, shared prompts, eviction | |
 | 7 | CUDA and speculative decoding | |
@@ -29,19 +29,31 @@ The tests also cut one text into pieces in different ways. With the cache, the s
 
 ## How fast is it?
 
-On one core of a 2.1 GHz Xeon, in 32-bit floats:
+On 4 cores of a 2.1 GHz Xeon, for a 150-token answer:
 
-| | Tokens per second |
-|---|---|
-| Whole text again for every token (`--no-cache`), 30-token answer | 0.69 |
-| With the cache, 30-token answer | 4.45 |
-| With the cache, 195-token answer | 4.29 |
+| Weights | Memory for weights | Tokens per second | Reading a 512-token prompt |
+|---|---|---|---|
+| f32 | 2,384 MB | 17.7 | 5.6 s |
+| q8 (default) | 671 MB | 38.3 | 2.8 s |
+| q4 | 451 MB | 49.3 | 3.5 s |
 
-Both ways write the same answer. Without the cache every token takes longer than the one before, with it the time hardly grows. The cache costs 0.23 MB for each token of text. Threads and smaller weights come in stage 3.
+How it got here, for a 30-token answer: 0.69 tokens per second when the whole text was read again for every token, 4.45 with the cache, and 38.1 with 4 threads, SIMD and 8-bit weights. The cache costs 0.23 MB for each token of text.
+
+## What do smaller weights cost?
+
+Measured on the first 8,192 tokens of WikiText-2, in windows of 512 (`tools/quality.py`). Perplexity says how surprised the model is by real text, and lower is better. In f32 the loss of one window is the same as with transformers, to four digits.
+
+| Weights | Perplexity | Same best token as f32 |
+|---|---|---|
+| f32 | 32.72 | 100% |
+| q8 | 32.61 | 96.6% |
+| q4 | 36.26 | 77.1% |
+
+8 bits cost nothing that can be measured here. The small difference in its favour is noise. 4 bits are faster but clearly worse, because a model this small has little to spare. That is why q8 is the default.
 
 ## Run it
 
-It needs Linux (or WSL2 on Windows), CMake 3.22 or newer and a C++20 compiler. The model is a 1.5 GB download and takes about 2.5 GB of memory.
+It needs Linux (or WSL2 on Windows), CMake 3.22 or newer and a C++20 compiler. The model is a 1.5 GB download.
 
 ```bash
 cmake -S . -B build && cmake --build build -j
@@ -61,7 +73,7 @@ build/llm-engine generate --model models/qwen3-0.6b --prompt "What is the capita
 ctest --test-dir build --output-on-failure
 ```
 
-They need no download. Two tiny models with random weights are in `tests/data`, together with what transformers computes for them. To compare the real model:
+They need no download. Two tiny models with random weights are in `tests/data`, together with what transformers computes for them. GitHub runs them with gcc and clang, with and without AVX2, and with checkers for memory and thread errors. To compare the real model:
 
 ```bash
 pip install -r tools/requirements.txt && python3 tools/compare.py --model models/qwen3-0.6b
@@ -74,3 +86,5 @@ pip install -r tools/requirements.txt && python3 tools/compare.py --model models
 3. `model.cpp` looks up a vector for each token and sends it through 28 layers. In each one, attention lets tokens look at the ones before them, and a feed-forward part works on each token alone.
 4. The last vector is compared with every token in the vocabulary. The best one is the next token, and it starts again.
 5. `cache.cpp` keeps the keys and values that attention made for every token, so only the new token goes through the layers.
+6. `matrix.cpp` packs weights into blocks of 32 numbers that share one scale. `kernels.cpp` multiplies them with AVX2 or VNNI instructions, or in plain C++ where there are none.
+7. `thread_pool.cpp` splits each matrix over all cores. The result is the same to the last bit, whatever the number of threads.
