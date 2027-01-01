@@ -44,7 +44,8 @@ constexpr const char* kHelp =
   serve      Answer over HTTP, in the way of the OpenAI API
       --host <address>      Where to listen (default 127.0.0.1, which is only this computer)
       --port <n>            (default 8080)
-      --context <n>         Most tokens of one conversation with its answer (default 4096)
+      --context <n>         Most tokens of one conversation with its answer (default 2048)
+      --together <n>        How many requests are worked on at once (default 8)
       --queue <n>           How many requests may wait (default 16)
       --name <name>         What the model is called (default: the name of its folder)
       If the variable ENGINE_API_KEY is set, every request needs that key
@@ -76,7 +77,7 @@ Options read_options(int argc, char** argv) {
     const std::string arg = argv[i];
     const auto one_of = [&](std::initializer_list<const char*> l) { return std::any_of(l.begin(), l.end(), [&](const char* s) { return arg == s; }); };
     if (one_of({"--think", "--raw", "--no-cache", "--chat"})) out.values[arg.substr(2)] = "";
-    else if (!one_of({"--model", "--prompt", "--system", "--max-tokens", "--ids", "--out", "--file", "--tokens", "--weights", "--threads", "--host", "--port", "--context", "--queue", "--name"})) throw std::invalid_argument("unknown option " + arg);
+    else if (!one_of({"--model", "--prompt", "--system", "--max-tokens", "--ids", "--out", "--file", "--tokens", "--weights", "--threads", "--host", "--port", "--context", "--together", "--queue", "--name"})) throw std::invalid_argument("unknown option " + arg);
     else if (++i >= argc) throw std::invalid_argument(arg + " needs a value");
     else out.values[arg.substr(2)] = argv[i];
   }
@@ -156,11 +157,12 @@ int serve(const Options& o) {
   const int port = whole_number(o.get("port", "8080"));
   if (port > 65535) throw std::invalid_argument("--port must be at most 65535");
   const Tokenizer tokenizer(dir + "/tokenizer.json");
-  const Engine engine(o);
+  Engine engine(o);
   const Config& config = engine.model.config();
   const char* key = std::getenv("ENGINE_API_KEY");
   const auto folder = std::filesystem::weakly_canonical(dir).filename().string();
-  Scheduler scheduler(engine.model, std::min(size_t(whole_number(o.get("context", "4096"))), config.max_positions), size_t(whole_number(o.get("queue", "16"))));
+  const Scheduler::Limits limits{.context = std::min(size_t(whole_number(o.get("context", "2048"))), config.max_positions), .together = size_t(whole_number(o.get("together", "8"))), .waiting = size_t(whole_number(o.get("queue", "16")))};
+  Scheduler scheduler(engine.model, engine.pool, limits);
   Api api(tokenizer, scheduler, {.model_name = o.get("name", folder), .key = key ? key : "", .defaults = config.sampling});
   HttpServer server(host, static_cast<uint16_t>(port), {}, [&](const HttpRequest& request, HttpReply& reply) {
     const auto start = std::chrono::steady_clock::now();
@@ -169,6 +171,7 @@ int serve(const Options& o) {
     std::fprintf(stderr, "%s %s %d %.0f ms\n", request.method.c_str(), request.path.c_str(), reply.status(), ms);
   });
   std::fprintf(stderr, "Serving %s on http://%s:%u/v1 (%zu threads, %s%s)\n", o.get("name", folder).c_str(), host.c_str(), server.port(), engine.pool.threads(), kernel_name(), key && *key ? ", with a key" : "");
+  std::fprintf(stderr, "%zu requests at once, %zu tokens each: up to %.1f GB for their caches\n", limits.together, limits.context, static_cast<double>(Cache(config, limits.context).bytes() * limits.together) / 1e9);
   int signal = 0;
   sigwait(&signals, &signal);
   std::fprintf(stderr, "Stopping\n");

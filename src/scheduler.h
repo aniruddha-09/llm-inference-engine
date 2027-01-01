@@ -45,28 +45,45 @@ class Job {
   std::optional<End> end_;
 };
 
-// Owns the thread that uses the model. For now it works on one request at a time.
+// Owns the thread that uses the model, and works on many requests together. It goes in steps.
+// In each one, every request that is writing gets one token, and requests that are new read
+// a piece of their prompt beside them. Nobody waits for a whole answer of somebody else.
 class Scheduler {
  public:
-  // At most max_waiting requests may queue behind the one that is running.
-  Scheduler(const Model& model, size_t context, size_t max_waiting);
+  struct Limits {
+    size_t context = 2048;  // most tokens of one request, with its answer
+    size_t together = 8;    // requests that are worked on at once
+    size_t waiting = 16;    // requests in line behind them
+  };
+  Scheduler(const Model& model, ThreadPool& pool, Limits limits);
   ~Scheduler();
 
   // Null if too many are waiting. The prompt and max_tokens together must fit into context().
   std::shared_ptr<Job> submit(Generation generation);
-  size_t context() const { return cache_.capacity(); }
+  size_t context() const { return limits_.context; }
 
  private:
+  struct Running {
+    std::shared_ptr<Job> job;
+    Cache cache;
+    Sampler sampler;
+    size_t made = 0;
+    int32_t last = 0;  // the newest token, which the model has not read yet
+    std::optional<Job::End> end;
+    bool reading() const { return cache.size() < job->generation_.prompt.size(); }
+  };
   void loop();
-  Job::End run(Job& job);
+  bool admit();  // false when it is time to stop
+  void step();
 
   const Model& model_;
-  Cache cache_;
-  const size_t max_waiting_;
-  std::atomic<bool> stop_ = false;
-  bool running_ = false;
-  std::mutex mutex_;
+  ThreadPool& pool_;
+  const Limits limits_;
+  std::vector<std::unique_ptr<Running>> running_;  // only for the thread
+  std::mutex mutex_;  // for everything below
   std::condition_variable work_;
+  bool stop_ = false;
+  size_t busy_ = 0;  // how many are running
   std::deque<std::shared_ptr<Job>> waiting_;
   std::thread thread_;
 };

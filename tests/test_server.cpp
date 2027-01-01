@@ -30,7 +30,7 @@ struct TestServer {
   Api api;
   HttpServer server;
   explicit TestServer(const std::string& key = "", size_t queue = 16, HttpServer::Limits limits = {})
-      : scheduler(model, 64, queue), api(tokenizer, scheduler, {"tiny", key, {}}), server("127.0.0.1", 0, limits, [this](const HttpRequest& q, HttpReply& r) { api.handle(q, r); }) {}
+      : scheduler(model, pool, {64, 4, queue}), api(tokenizer, scheduler, {"tiny", key, {}}), server("127.0.0.1", 0, limits, [this](const HttpRequest& q, HttpReply& r) { api.handle(q, r); }) {}
 };
 
 struct Client {
@@ -233,10 +233,82 @@ TEST("server: many clients at once, and some who leave") {
   CHECK(good == 16);
 }
 
+namespace {
+
+struct Finished { std::vector<int32_t> tokens; Job::End end; };
+Finished collect(Job& job) {
+  Finished out{};
+  for (;;) {
+    const Job::Next n = job.next(10s);
+    if (n.end) { out.end = *n.end; return out; }
+    if (!n.token) throw std::runtime_error("nothing came for ten seconds");
+    out.tokens.push_back(*n.token);
+  }
+}
+
+// With random weights most tokens are as likely as any other, so nearly nothing stops by itself.
+Generation order(int seed, size_t prompt, size_t most) {
+  Generation g{{}, most, {.temperature = seed % 3 ? 1.0f : 0.0f, .top_p = 0.9f, .seed = uint64_t(seed)}};
+  for (size_t i = 0; i < prompt; ++i) g.prompt.push_back(int32_t(3 + (size_t(seed) * 37 + i * 11) % 300));
+  return g;
+}
+
+}  // namespace
+
+TEST("scheduler: an answer is the same alone and among others") {
+  ThreadPool pool(3);
+  const Model model(kDir, Format::kQ8, pool);
+  const auto sizes = [](int i) { return std::pair(size_t(1 + i * 7 % 40), size_t(1 + i * 5 % 24)); };
+  constexpr int kJobs = 40;
+  std::vector<Finished> alone;
+  {
+    Scheduler one(model, pool, {64, 1, 0});
+    for (int i = 0; i < kJobs; ++i) alone.push_back(collect(*one.submit(order(i, sizes(i).first, sizes(i).second))));
+  }
+  ThreadPool other_pool(2);
+  Scheduler many(model, other_pool, {64, 7, 1000});
+  std::vector<std::shared_ptr<Job>> jobs, leaving;
+  for (int i = 0; i < kJobs; ++i) {
+    jobs.push_back(many.submit(order(i, sizes(i).first, sizes(i).second)));
+    leaving.push_back(many.submit(order(i + 500, 20, 40)));  // some leave in the middle
+    if (i % 2) leaving.back()->cancel();
+    if (i % 8 == 0) std::this_thread::sleep_for(2ms);
+  }
+  for (size_t i = 0; i < jobs.size(); ++i) {
+    if (i == 10) for (const auto& j : leaving) j->cancel();
+    const Finished f = collect(*jobs[i]);
+    CHECK(f.tokens == alone[i].tokens && f.end == alone[i].end);
+  }
+}
+
+TEST("scheduler: a short request does not wait for a long one") {
+  ThreadPool pool(2);
+  const Model model(kDir, Format::kF32, pool);
+  Scheduler s(model, pool, {64, 2, 4});
+  Generation g;
+  for (int seed = 0; g.prompt.empty(); seed += 3)  // find an answer that does not stop by itself
+    if (const auto o = order(seed, 4, 60); collect(*s.submit(o)).tokens.size() == 60) g = o;
+
+  // The tiny model would be done before anybody could ask twice, so somebody else keeps its threads busy.
+  std::atomic<bool> stop = false;
+  std::thread brake([&] { while (!stop) { pool.run(2, [](size_t, size_t) { std::this_thread::sleep_for(300us); }); std::this_thread::sleep_for(50us); } });
+  const auto slow = s.submit(g);
+  const bool writing = slow->next(10s).token.has_value();
+  (void)collect(*s.submit(order(1, 4, 1)));
+  size_t rest = 0;
+  while (slow->next(0ms).token) ++rest;
+  stop = true;
+  brake.join();
+  CHECK(writing && rest < 50);  // the short one was done while the long one was still at work
+  CHECK(collect(*slow).end == Job::End::kLength);
+}
+
 TEST("scheduler: queue, cancel and shutdown") {
   ThreadPool pool(1);
   const Model model(kDir, Format::kF32, pool);
-  auto scheduler = std::make_unique<Scheduler>(model, 64, 2);
+  auto scheduler = std::make_unique<Scheduler>(model, pool, Scheduler::Limits{64, 1, 2});
+  CHECK_THROWS(Scheduler(model, pool, {65, 1, 1}));
+  CHECK_THROWS(Scheduler(model, pool, {64, 0, 1}));
   CHECK_THROWS(scheduler->submit({{}, 1, {}}));
   CHECK_THROWS(scheduler->submit({{1}, 64, {}}));
   std::vector<std::shared_ptr<Job>> jobs;
