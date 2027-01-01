@@ -236,7 +236,7 @@ void Api::handle(const HttpRequest& request, HttpReply& reply) {
       const Scheduler::Stats s = scheduler_.stats();
       std::string out = "{";
       for (const auto& [name, value] : std::initializer_list<std::pair<const char*, uint64_t>>{{"running", s.running}, {"waiting", s.waiting}, {"blocks", s.blocks}, {"blocks_in_use", s.blocks_in_use}, {"blocks_kept", s.blocks_kept},
-                                                                                              {"prompt_tokens", s.prompt_tokens}, {"prompt_tokens_saved", s.prompt_tokens_saved}, {"tokens", s.tokens}, {"stepped_back", s.stepped_back}})
+                                                                                              {"prompt_tokens", s.prompt_tokens}, {"prompt_tokens_saved", s.prompt_tokens_saved}, {"tokens", s.tokens}, {"stepped_back", s.stepped_back}, {"guesses", s.guesses}, {"guesses_right", s.guesses_right}})
         out += (out.size() > 1 ? "," : "") + quote(name) + ":" + std::to_string(value);
       reply.send(200, out + "}");
     } else if (request.path == "/v1/models") {

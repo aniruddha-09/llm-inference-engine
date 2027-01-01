@@ -8,6 +8,7 @@
 #include <thread>
 
 #include "api.h"
+#include "cpu_model.h"
 #include "http.h"
 #include "json.h"
 #include "sampler.h"
@@ -24,7 +25,7 @@ const std::string kDir = TEST_DATA "/tiny";
 // A real server with the tiny model, on a free port.
 struct TestServer {
   ThreadPool pool{2};
-  Model model{kDir, Format::kF32, pool};
+  CpuModel model{kDir, Format::kF32, pool};
   Tokenizer tokenizer{kDir + "/tokenizer.json"};
   Scheduler scheduler;
   Api api;
@@ -147,7 +148,7 @@ TEST("http: heads and body lengths") {
 TEST("server: a completion is what the model says") {
   TestServer s;
   std::vector<int32_t> ids = s.tokenizer.encode("the train");
-  Cache cache(s.model.config(), 64);
+  Cache cache(s.model, 64);
   TextStream text(s.tokenizer, {});
   std::string want;
   const size_t prompt = ids.size();
@@ -257,7 +258,7 @@ Generation order(int seed, size_t prompt, size_t most) {
 
 TEST("scheduler: an answer is the same alone and among others") {
   ThreadPool pool(3);
-  const Model model(kDir, Format::kQ8, pool);
+  const CpuModel model(kDir, Format::kQ8, pool);
   const auto sizes = [](int i) { return std::pair(size_t(1 + i * 7 % 40), size_t(1 + i * 5 % 24)); };
   constexpr int kJobs = 40;
   std::vector<Finished> alone;
@@ -283,7 +284,7 @@ TEST("scheduler: an answer is the same alone and among others") {
 
 TEST("scheduler: with too little memory the answers are the same") {
   ThreadPool pool(3);
-  const Model model(kDir, Format::kQ8, pool);
+  const CpuModel model(kDir, Format::kQ8, pool);
   constexpr int kJobs = 30;
   const auto make = [](int i) {  // some begin the same
     Generation g = order(i, size_t(1 + i * 7 % 20), size_t(30 + i % 10));
@@ -310,9 +311,47 @@ TEST("scheduler: with too little memory the answers are the same") {
   }
 }
 
+TEST("guesses: what came after the same tokens before") {
+  using V = std::vector<int32_t>;
+  CHECK((guess_next(V{1, 2, 3, 4, 9, 2, 3}, 2) == V{4, 9}));
+  CHECK((guess_next(V{1, 2, 3, 7, 2, 3, 8, 2, 3}, 1) == V{8}));        // the newest
+  CHECK((guess_next(V{1, 2, 3, 7, 5, 2, 3, 8, 1, 2, 3}, 1) == V{7}));  // but rather the longest
+  CHECK((guess_next(V{5, 5, 5}, 4) == V{5}));
+  CHECK(guess_next(V{1, 2, 3}, 4).empty() && guess_next(V{1, 2, 1}, 4).empty() && guess_next(V{1}, 4).empty() && guess_next(V{}, 4).empty());
+}
+
+TEST("scheduler: guesses never change an answer") {
+  ThreadPool pool(2);
+  const CpuModel model(kDir, Format::kQ8, pool);
+  const auto make = [](int i) {
+    Generation g = order(i, 6, 50);
+    g.prompt.insert(g.prompt.end(), g.prompt.begin(), g.prompt.end() - 1);  // says everything twice
+    if (i % 2) { g.sampling.temperature = 0.05f; }
+    return g;
+  };
+  uint64_t right = 0;
+  for (const size_t blocks : {size_t(40), size_t(7)}) {
+    std::vector<std::vector<Finished>> answers;
+    for (const size_t guesses : {0, 1, 8}) {
+      Scheduler s(model, pool, {64, 5, 100, blocks, true, guesses});
+      std::vector<std::shared_ptr<Job>> jobs;
+      for (int i = 0; i < 24; ++i) jobs.push_back(s.submit(make(i)));
+      answers.emplace_back();
+      for (const auto& j : jobs) answers.back().push_back(collect(*j));
+      const auto n = s.stats();
+      CHECK(guesses ? n.guesses > 0 && n.guesses_right <= n.guesses : n.guesses == 0);
+      CHECK(n.blocks_in_use == 0);
+      right += n.guesses_right;
+    }
+    for (size_t k = 1; k < answers.size(); ++k)
+      for (size_t i = 0; i < 24; ++i) CHECK(answers[k][i].tokens == answers[0][i].tokens && answers[k][i].end == answers[0][i].end);
+  }
+  CHECK(right > 0);
+}
+
 TEST("scheduler: the same prompt is only read once") {
   ThreadPool pool(1);
-  const Model model(kDir, Format::kF32, pool);
+  const CpuModel model(kDir, Format::kF32, pool);
   Scheduler s(model, pool, {64, 8, 8, 32});
   const Generation g = order(3, 50, 2);
   std::vector<std::shared_ptr<Job>> jobs;
@@ -334,7 +373,7 @@ TEST("scheduler: the same prompt is only read once") {
 
 TEST("scheduler: a short request does not wait for a long one") {
   ThreadPool pool(2);
-  const Model model(kDir, Format::kF32, pool);
+  const CpuModel model(kDir, Format::kF32, pool);
   Scheduler s(model, pool, {64, 2, 4, 8});
   Generation g;
   for (int seed = 0; g.prompt.empty(); seed += 3)  // find an answer that does not stop by itself
@@ -356,7 +395,7 @@ TEST("scheduler: a short request does not wait for a long one") {
 
 TEST("scheduler: queue, cancel and shutdown") {
   ThreadPool pool(1);
-  const Model model(kDir, Format::kF32, pool);
+  const CpuModel model(kDir, Format::kF32, pool);
   auto scheduler = std::make_unique<Scheduler>(model, pool, Scheduler::Limits{64, 1, 2, 4});
   CHECK_THROWS(Scheduler(model, pool, {65, 1, 1, 8}));
   CHECK_THROWS(Scheduler(model, pool, {64, 0, 1, 8}));

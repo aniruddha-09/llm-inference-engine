@@ -1,13 +1,12 @@
 #pragma once
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <string>
 #include <vector>
 
 #include "cache.h"
-#include "matrix.h"
 #include "sampler.h"
-#include "thread_pool.h"
 
 namespace engine {
 
@@ -25,41 +24,36 @@ struct Config {
   static Config load(const std::string& dir);
 };
 
-// Qwen3. The model itself never changes, so one can serve many caches.
+// Qwen3, wherever it runs. The model itself never changes, so one can serve many caches.
 class Model {
  public:
-  // The pool must live longer than the model.
-  Model(const std::string& dir, Format format, ThreadPool& pool);
+  explicit Model(Config config) : config_(std::move(config)) {}
+  virtual ~Model() = default;
   const Config& config() const { return config_; }
-  size_t bytes() const;  // of all weights
+  virtual size_t bytes() const = 0;  // of all weights
+  virtual std::string where() const = 0;  // what it runs on, for people
+  // Memory for keys and values, where this model can reach it.
+  virtual std::unique_ptr<BlockMemory> new_memory(size_t blocks) const = 0;
+  virtual size_t block_bytes() const = 0;
 
-  // Reads tokens that follow the ones in the cache, and adds them to it. Returns the scores
-  // for the token after the last one, one for each token of the vocabulary.
-  // If the tokens are refused, the cache stays as it was.
+  // Reads the next tokens of several texts at once, each with its own cache, and adds them to
+  // it. Weights come from memory once for all of them, which is what makes this faster than one
+  // by one. Returns one row of scores for each of the last `scores` tokens of each part. If
+  // something is refused, the texts in the caches stay as they were.
+  struct Part { std::span<const int32_t> ids; Cache* cache; size_t scores = 1; };
+  virtual std::vector<float> forward(std::span<const Part> parts) const = 0;
+
+  // Scores for the token after the last one, one for each token of the vocabulary.
   std::vector<float> next_logits(std::span<const int32_t> ids, Cache& cache) const;
-  // Reads the next tokens of several texts at once, each with its own cache. Weights come
-  // from memory once for all of them, which is what makes this faster than one by one. Returns
-  // one row of scores for each part that wants them. They are the same to the last bit as alone.
-  struct Part { std::span<const int32_t> ids; Cache* cache; bool wants_logits = true; };
-  std::vector<float> forward(std::span<const Part> parts) const;
-  // Scores for every new position of one text, one row after another.
+  // The same for every new position, one row after another.
   std::vector<float> all_logits(std::span<const int32_t> ids, Cache& cache) const;
 
- private:
-  struct Layer {
-    std::vector<float> attention_norm, q_norm, k_norm, mlp_norm;
-    Matrix q, k, v, o, gate, up, down;
-  };
-  std::vector<float> hidden_states(std::span<const Part> parts) const;
-  void attention(size_t index, std::vector<float>& x, size_t count, std::span<const Part> parts, std::span<const float> turns) const;
-  void feed_forward(const Layer& layer, std::vector<float>& x, size_t count) const;
+ protected:
+  // Checks everything and gets the memory. Returns how many tokens there are in all.
+  size_t prepare(std::span<const Part> parts) const;
 
-  Config config_;
-  ThreadPool& pool_;
-  std::vector<float> norm_;
-  Matrix embeddings_, output_;  // output_ is empty if the embeddings are used again
-  std::vector<Layer> layers_;
-  std::vector<float> frequencies_;
+ private:
+  const Config config_;
 };
 
 }  // namespace engine

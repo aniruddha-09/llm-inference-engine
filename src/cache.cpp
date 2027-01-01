@@ -1,9 +1,6 @@
 #include "cache.h"
 
-#include <sys/mman.h>
-
 #include <algorithm>
-#include <new>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -24,20 +21,11 @@ size_t BlockPool::Hash::operator()(const Key& k) const {
   return h;
 }
 
-size_t BlockPool::block_bytes(const Config& c) { return 2 * c.layers * c.kv_heads * c.head_dim * kTokens * sizeof(float); }
-
-BlockPool::BlockPool(const Config& c, size_t blocks, bool share)
-    : layers_(c.layers), kv_heads_(c.kv_heads), head_dim_(c.head_dim), max_positions_(c.max_positions), numbers_(block_bytes(c) / sizeof(float)), share_(share),
+BlockPool::BlockPool(const Model& model, size_t blocks, bool share)
+    : model_(model), share_(share), memory_(blocks > 0 && blocks <= UINT32_MAX ? model.new_memory(blocks) : throw std::invalid_argument("the cache needs at least one block")), blocks_(blocks),
       index_(16, Hash{uint64_t(std::random_device{}()) << 32 | std::random_device{}()}) {
-  if (blocks == 0 || blocks > UINT32_MAX) throw std::invalid_argument("the cache needs at least one block");
-  blocks_.resize(blocks);
   for (size_t i = blocks; i-- > 0;) free_.push_back(static_cast<uint32_t>(i));
-  void* p = ::mmap(nullptr, blocks * numbers_ * sizeof(float), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-  if (p == MAP_FAILED) throw std::bad_alloc();
-  memory_ = static_cast<float*>(p);
 }
-
-BlockPool::~BlockPool() { ::munmap(memory_, blocks_.size() * numbers_ * sizeof(float)); }
 
 std::optional<uint32_t> BlockPool::take() {
   uint32_t b;
@@ -77,12 +65,12 @@ void BlockPool::publish(uint32_t b, const Key& key) {
   blocks_[b].id = next_id_++;  // never used twice, so a block cannot be found behind one that is gone
 }
 
-Cache::Cache(BlockPool& pool, size_t capacity) : pool_(&pool), kv_heads_(pool.kv_heads_), head_dim_(pool.head_dim_), capacity_(std::min(capacity, pool.max_positions_)) {
+Cache::Cache(BlockPool& pool, size_t capacity) : pool_(&pool), capacity_(std::min(capacity, pool.model_.config().max_positions)) {
   if (capacity_ == 0) throw std::invalid_argument("the cache must hold at least one token");
 }
 
-Cache::Cache(const Config& c, size_t capacity) : own_(std::make_unique<BlockPool>(c, BlockPool::blocks_for(capacity), false)), pool_(own_.get()), kv_heads_(c.kv_heads), head_dim_(c.head_dim), capacity_(capacity) {
-  if (capacity > c.max_positions) throw std::invalid_argument("the cache can hold at most " + std::to_string(c.max_positions) + " tokens");
+Cache::Cache(const Model& model, size_t capacity) : own_(std::make_unique<BlockPool>(model, BlockPool::blocks_for(capacity), false)), pool_(own_.get()), capacity_(capacity) {
+  if (capacity > model.config().max_positions) throw std::invalid_argument("the cache can hold at most " + std::to_string(model.config().max_positions) + " tokens");
 }
 
 Cache::~Cache() { truncate(0); }
@@ -103,7 +91,7 @@ bool Cache::reserve(size_t count) {
   if ((want > have ? want - have : 0) + copy > pool_->available()) return false;
   if (copy) {
     const uint32_t old = blocks_[tail], fresh = *pool_->take();
-    std::copy_n(pool_->data(old), pool_->numbers_, pool_->data(fresh));
+    pool_->memory_->copy(old, fresh);
     blocks_[tail] = fresh;
     pool_->release(old);
   }
@@ -155,7 +143,5 @@ void Cache::add(std::span<const int32_t> ids) {
     }
   }
 }
-
-bool Cache::fits(const Config& c) const { return pool_->layers_ == c.layers && kv_heads_ == c.kv_heads && head_dim_ == c.head_dim; }
 
 }  // namespace engine

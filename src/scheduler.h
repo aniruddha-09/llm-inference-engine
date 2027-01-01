@@ -7,11 +7,13 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <thread>
 #include <vector>
 
 #include "model.h"
 #include "sampler.h"
+#include "thread_pool.h"
 
 namespace engine {
 
@@ -48,12 +50,19 @@ class Job {
   std::optional<End> end_;
 };
 
+// Looks for the last few tokens further up in the text, and returns up to `most` of those that came
+// next. Texts repeat themselves more than one might think: names, code, and everything that is quoted.
+std::vector<int32_t> guess_next(std::span<const int32_t> text, size_t most);
+
 // Owns the thread that uses the model, and works on many requests together. It goes in steps.
 // In each one, every request that is writing gets one token, and requests that are new read
 // a piece of their prompt beside them. Nobody waits for a whole answer of somebody else.
 //
 // Memory is handed out as it is needed. When there is none left, the newest request steps
 // back. Later it reads its text again and goes on, and its answer is the same as without that.
+//
+// It also guesses ahead. The model checks several guesses in one step, for little more than the
+// price of one token. Only what it would have written anyway is kept, so the answer stays the same.
 class Scheduler {
  public:
   struct Limits {
@@ -62,10 +71,11 @@ class Scheduler {
     size_t waiting = 16;    // requests in line behind them
     size_t blocks = 256;    // of cache memory, for everybody
     bool share = true;      // the memory of texts that begin the same
+    size_t guesses = 8;     // most tokens that are guessed ahead, 0 for none
   };
   struct Stats {
     size_t running = 0, waiting = 0, blocks = 0, blocks_in_use = 0, blocks_kept = 0;
-    uint64_t prompt_tokens = 0, prompt_tokens_saved = 0, tokens = 0, stepped_back = 0;
+    uint64_t prompt_tokens = 0, prompt_tokens_saved = 0, tokens = 0, stepped_back = 0, guesses = 0, guesses_right = 0;
   };
   Scheduler(const Model& model, ThreadPool& pool, Limits limits);
   ~Scheduler();
@@ -85,6 +95,9 @@ class Scheduler {
     Sampler sampler;
     size_t made = 0, saved = 0;
     std::optional<Job::End> end;
+    size_t bold = 4;  // how many tokens to guess. Grows when they are right
+    size_t pause = 0;  // no guesses for this many tokens, because they were wrong
+    size_t guessed = 0;  // tokens at the end of the text that are only guesses, during a step
     size_t unread() const { return text.size() - cache.size(); }
   };
   using Runners = std::deque<std::unique_ptr<Running>>;
@@ -94,6 +107,7 @@ class Scheduler {
   void step_back();
   void show();  // brings stats() up to date
   void step();
+  void guess(Running& r);
   bool same_ahead(const Running& r) const;
 
   const Model& model_;

@@ -9,15 +9,16 @@
 #include <iostream>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
 
 #include "api.h"
 #include "json.h"
-#include "kernels.h"
 #include "mapped_file.h"
 #include "http.h"
+#include "cpu_model.h"
 #include "model.h"
 #include "scheduler.h"
 #include "text_stream.h"
@@ -48,6 +49,7 @@ constexpr const char* kHelp =
       --together <n>        How many requests are worked on at once (default 8)
       --cache-mb <n>        Memory for what the model remembers, for everybody (default 1024)
       --no-sharing          Keep nothing of a text for others that begin the same
+      --guesses <n>         Most tokens to guess ahead, 0 for none (default 8)
       --queue <n>           How many requests may wait (default 16)
       --name <name>         What the model is called (default: the name of its folder)
       If the variable ENGINE_API_KEY is set, every request needs that key
@@ -79,7 +81,7 @@ Options read_options(int argc, char** argv) {
     const std::string arg = argv[i];
     const auto one_of = [&](std::initializer_list<const char*> l) { return std::any_of(l.begin(), l.end(), [&](const char* s) { return arg == s; }); };
     if (one_of({"--think", "--raw", "--no-cache", "--chat", "--no-sharing"})) out.values[arg.substr(2)] = "";
-    else if (!one_of({"--model", "--prompt", "--system", "--max-tokens", "--ids", "--out", "--file", "--tokens", "--weights", "--threads", "--host", "--port", "--context", "--together", "--cache-mb", "--queue", "--name"})) throw std::invalid_argument("unknown option " + arg);
+    else if (!one_of({"--model", "--prompt", "--system", "--max-tokens", "--ids", "--out", "--file", "--tokens", "--weights", "--threads", "--host", "--port", "--context", "--together", "--cache-mb", "--guesses", "--queue", "--name"})) throw std::invalid_argument("unknown option " + arg);
     else if (++i >= argc) throw std::invalid_argument(arg + " needs a value");
     else out.values[arg.substr(2)] = argv[i];
   }
@@ -96,8 +98,8 @@ int whole_number(const std::string& text) {
 
 struct Engine {
   ThreadPool pool;
-  Model model;
-  explicit Engine(const Options& o) : pool(threads(o)), model(o.need("model"), format(o), pool) {}
+  std::unique_ptr<Model> model;
+  explicit Engine(const Options& o) : pool(threads(o)), model(std::make_unique<CpuModel>(o.need("model"), format(o), pool)) {}
   static size_t threads(const Options& o) { return o.has("threads") ? size_t(whole_number(o.get("threads", ""))) : std::max(1u, std::thread::hardware_concurrency()); }
   static Format format(const Options& o) {
     const std::string name = o.get("weights", "q8");
@@ -114,8 +116,8 @@ int generate(const Options& o) {
   const auto start = Clock::now();
   const Tokenizer tokenizer(dir + "/tokenizer.json");
   const Engine engine(o);
-  const Model& model = engine.model;
-  std::fprintf(stderr, "Loaded in %.1f s: %.0f MB of weights, %zu threads, %s\n", seconds(start), static_cast<double>(model.bytes()) / 1e6, engine.pool.threads(), kernel_name());
+  const Model& model = *engine.model;
+  std::fprintf(stderr, "Loaded in %.1f s: %.0f MB of weights, %s\n", seconds(start), static_cast<double>(model.bytes()) / 1e6, model.where().c_str());
 
   std::vector<Message> messages;
   if (o.has("system")) messages.push_back({"system", o.get("system", "")});
@@ -123,7 +125,7 @@ int generate(const Options& o) {
   std::vector<int32_t> ids = o.has("raw") ? tokenizer.encode(prompt) : tokenizer.encode(chat_prompt(messages, o.has("think")));
   const Config& config = model.config();
   if (ids.size() > config.max_positions) throw std::invalid_argument("the prompt is longer than the model allows");
-  Cache cache(config, std::min(ids.size() + static_cast<size_t>(most), config.max_positions));
+  Cache cache(model, std::min(ids.size() + static_cast<size_t>(most), config.max_positions));
   const bool again = o.has("no-cache");
   const size_t prompt_size = ids.size();
   TextStream stream(tokenizer, {});
@@ -143,7 +145,7 @@ int generate(const Options& o) {
   std::cout << stream.finish() << std::endl;
   std::fprintf(stderr, "Prompt: %zu tokens, first token after %.2f s\n", prompt_size, reading);
   if (made > 1) std::fprintf(stderr, "Then: %d tokens in %.2f s, %.2f tokens per second\n", made - 1, writing, (made - 1) / std::max(writing, 1e-9));
-  std::fprintf(stderr, "Cache: %.1f MB\n", static_cast<double>(BlockPool::blocks_for(cache.size()) * BlockPool::block_bytes(config)) / 1e6);
+  std::fprintf(stderr, "Cache: %.1f MB\n", static_cast<double>(BlockPool::blocks_for(cache.size()) * model.block_bytes()) / 1e6);
   return 0;
 }
 
@@ -160,11 +162,11 @@ int serve(const Options& o) {
   if (port > 65535) throw std::invalid_argument("--port must be at most 65535");
   const Tokenizer tokenizer(dir + "/tokenizer.json");
   Engine engine(o);
-  const Config& config = engine.model.config();
+  const Config& config = engine.model->config();
   const char* key = std::getenv("ENGINE_API_KEY");
   const auto folder = std::filesystem::weakly_canonical(dir).filename().string();
-  const Scheduler::Limits limits{.context = std::min(size_t(whole_number(o.get("context", "2048"))), config.max_positions), .together = size_t(whole_number(o.get("together", "8"))), .waiting = size_t(whole_number(o.get("queue", "16"))), .blocks = size_t(whole_number(o.get("cache-mb", "1024"))) * 1024 * 1024 / BlockPool::block_bytes(config), .share = !o.has("no-sharing")};
-  Scheduler scheduler(engine.model, engine.pool, limits);
+  const Scheduler::Limits limits{.context = std::min(size_t(whole_number(o.get("context", "2048"))), config.max_positions), .together = size_t(whole_number(o.get("together", "8"))), .waiting = size_t(whole_number(o.get("queue", "16"))), .blocks = size_t(whole_number(o.get("cache-mb", "1024"))) * 1024 * 1024 / engine.model->block_bytes(), .share = !o.has("no-sharing"), .guesses = size_t(whole_number(o.get("guesses", "8")))};
+  Scheduler scheduler(*engine.model, engine.pool, limits);
   Api api(tokenizer, scheduler, {.model_name = o.get("name", folder), .key = key ? key : "", .defaults = config.sampling});
   HttpServer server(host, static_cast<uint16_t>(port), {}, [&](const HttpRequest& request, HttpReply& reply) {
     const auto start = std::chrono::steady_clock::now();
@@ -172,7 +174,7 @@ int serve(const Options& o) {
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     std::fprintf(stderr, "%s %s %d %.0f ms\n", request.method.c_str(), request.path.c_str(), reply.status(), ms);
   });
-  std::fprintf(stderr, "Serving %s on http://%s:%u/v1 (%zu threads, %s%s)\n", o.get("name", folder).c_str(), host.c_str(), server.port(), engine.pool.threads(), kernel_name(), key && *key ? ", with a key" : "");
+  std::fprintf(stderr, "Serving %s on http://%s:%u/v1 (%s%s)\n", o.get("name", folder).c_str(), host.c_str(), server.port(), engine.model->where().c_str(), key && *key ? ", with a key" : "");
   std::fprintf(stderr, "Up to %zu requests at once with %zu tokens each, and cache memory for %zu tokens in all\n", limits.together, limits.context, limits.blocks * BlockPool::kTokens);
   int signal = 0;
   sigwait(&signals, &signal);
@@ -208,8 +210,8 @@ int score(const Options& o) {
   ids.resize(std::min(ids.size(), size_t(whole_number(o.get("tokens", "8192")))));
   if (ids.size() < 2) throw std::invalid_argument("the text is too short");
   const Engine engine(o);
-  const size_t vocab = engine.model.config().vocab;
-  Cache cache(engine.model.config(), std::min(kWindow, engine.model.config().max_positions));
+  const size_t vocab = engine.model->config().vocab;
+  Cache cache(*engine.model, std::min(kWindow, engine.model->config().max_positions));
   std::ofstream out;
   if (o.has("out")) out.open(o.get("out", ""));
   double sum = 0;
@@ -217,7 +219,7 @@ int score(const Options& o) {
   for (size_t from = 0; from + 1 < ids.size(); from += cache.capacity()) {
     cache.truncate(0);
     const auto part = std::span(ids).subspan(from, std::min(cache.capacity(), ids.size() - from));
-    std::vector<float> all = engine.model.all_logits(part, cache);
+    std::vector<float> all = engine.model->all_logits(part, cache);
     for (size_t t = 0; t + 1 < part.size(); ++t) {
       const std::span<float> row(&all[t * vocab], vocab);
       const float top = *std::max_element(row.begin(), row.end());
@@ -245,8 +247,8 @@ int logits(const Options& o) {
   }
   const std::string& path = o.need("out");
   const Engine engine(o);
-  const Model& model = engine.model;
-  Cache cache(model.config(), ids.size());
+  const Model& model = *engine.model;
+  Cache cache(model, ids.size());
   const std::vector<float> out = model.all_logits(ids, cache);
   std::ofstream file(path, std::ios::binary);
   file.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size() * sizeof(float)));

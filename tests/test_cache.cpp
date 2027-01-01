@@ -3,7 +3,7 @@
 #include <random>
 
 #include "cache.h"
-#include "model.h"
+#include "cpu_model.h"
 #include "test.h"
 
 using namespace engine;
@@ -18,9 +18,9 @@ std::vector<int32_t> text(size_t n, int32_t seed) {
 
 struct Setup {
   ThreadPool threads{2};
-  Model model{TEST_DATA "/tiny", Format::kF32, threads};
+  CpuModel model{TEST_DATA "/tiny", Format::kF32, threads};
   std::vector<float> fresh(const std::vector<int32_t>& ids) {
-    Cache c(model.config(), ids.size());
+    Cache c(model, ids.size());
     return model.next_logits(ids, c);
   }
   // Reads what is not known yet.
@@ -31,7 +31,7 @@ struct Setup {
 
 TEST("blocks: a text that begins the same uses the same memory") {
   Setup s;
-  BlockPool pool(s.model.config(), 8);
+  BlockPool pool(s.model, 8);
   Cache a(pool), b(pool), c(pool);
   std::vector<int32_t> one = text(40, 1), two = one;
   two[35] = 9;
@@ -46,7 +46,7 @@ TEST("blocks: a text that begins the same uses the same memory") {
 
 TEST("blocks: what is not used any more stays until its place is needed") {
   Setup s;
-  BlockPool pool(s.model.config(), 4);
+  BlockPool pool(s.model, 4);
   const auto one = text(33, 1), two = text(33, 2);
   { Cache a(pool); (void)s.read(a, one); }
   CHECK(pool.available() == 4 && pool.kept() == 2);
@@ -64,7 +64,7 @@ TEST("blocks: what is not used any more stays until its place is needed") {
 
 TEST("blocks: full memory is noticed before anything changes") {
   Setup s;
-  BlockPool pool(s.model.config(), 3);
+  BlockPool pool(s.model, 3);
   Cache a(pool), b(pool);
   CHECK(a.reserve(33) && !b.reserve(1) && b.reserve(0));
   CHECK_THROWS(s.model.next_logits(text(5, 1), b));
@@ -76,7 +76,7 @@ TEST("blocks: full memory is noticed before anything changes") {
 
 TEST("blocks: going back never changes what others use") {
   Setup s;
-  BlockPool pool(s.model.config(), 8);
+  BlockPool pool(s.model, 8);
   Cache a(pool), b(pool);
   const auto one = text(40, 1);
   (void)s.read(a, one);
@@ -91,7 +91,7 @@ TEST("blocks: going back never changes what others use") {
 
 TEST("blocks: thousands of random steps") {
   Setup s;
-  BlockPool pool(s.model.config(), 9);
+  BlockPool pool(s.model, 9);
   std::mt19937 random(3);
   const auto pick = [&](size_t n) { return size_t(random() % n); };
   std::vector<std::unique_ptr<Cache>> caches;

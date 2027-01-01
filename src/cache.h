@@ -11,7 +11,13 @@
 
 namespace engine {
 
-struct Config;
+class Model;
+
+// The memory itself, which may be on a graphics card.
+struct BlockMemory {
+  virtual ~BlockMemory() = default;
+  virtual void copy(uint32_t from, uint32_t to) = 0;
+};
 
 // Memory for keys and values, cut into blocks of 16 tokens that hold all layers. A block that
 // is full never changes again, so texts that begin the same can use the same ones. When nobody
@@ -22,14 +28,12 @@ class BlockPool {
  public:
   static constexpr size_t kTokens = 16;
 
-  // The system only hands the memory over when it is used for the first time.
-  BlockPool(const Config& config, size_t blocks, bool share = true);
-  ~BlockPool();
+  // The model must live longer than the pool.
+  BlockPool(const Model& model, size_t blocks, bool share = true);
   BlockPool(const BlockPool&) = delete;
   BlockPool& operator=(const BlockPool&) = delete;
 
   static size_t blocks_for(size_t tokens) { return (tokens + kTokens - 1) / kTokens; }
-  static size_t block_bytes(const Config& config);
   size_t size() const { return blocks_.size(); }
   size_t available() const { return free_.size() + idle_.size(); }  // also counts those that are only kept
   size_t kept() const { return idle_.size(); }
@@ -59,12 +63,11 @@ class BlockPool {
   void use(uint32_t block);
   void release(uint32_t block);
   void publish(uint32_t block, const Key& key);
-  float* data(uint32_t block) const { return memory_ + block * numbers_; }
 
-  const size_t layers_, kv_heads_, head_dim_, max_positions_, numbers_;  // the last one is for one block
+  const Model& model_;
   const bool share_;
   uint64_t next_id_ = 1;
-  float* memory_;
+  const std::unique_ptr<BlockMemory> memory_;
   std::vector<Block> blocks_;
   std::vector<uint32_t> free_;
   std::list<uint32_t> idle_;  // the one that was used longest ago comes first
@@ -76,7 +79,7 @@ class BlockPool {
 class Cache {
  public:
   explicit Cache(BlockPool& pool, size_t capacity = SIZE_MAX);
-  Cache(const Config& config, size_t capacity);  // with a pool of its own
+  Cache(const Model& model, size_t capacity);  // with a pool of its own
   ~Cache();
   Cache(const Cache&) = delete;
   Cache& operator=(const Cache&) = delete;
@@ -93,19 +96,17 @@ class Cache {
   // Two texts with the same one of these are the same up to their last full block.
   uint64_t before() const;
 
- private:
-  friend class Model;
-  // Where the numbers of one position are. The rest of its block follows, one position after another.
-  float* keys(size_t layer, size_t head, size_t position) const {
-    return pool_->data(blocks_[position / BlockPool::kTokens]) + ((2 * layer * kv_heads_ + head) * BlockPool::kTokens + position % BlockPool::kTokens) * head_dim_;
-  }
-  float* values(size_t layer, size_t head, size_t position) const { return keys(layer, kv_heads_ + head, position); }
-  bool fits(const Config& config) const;
-  void add(std::span<const int32_t> ids);  // their keys and values have been written
 
+  // For the model, which writes the keys and values of new tokens into the blocks.
+  bool belongs_to(const Model& model) const { return &pool_->model_ == &model; }
+  BlockMemory& memory() const { return *pool_->memory_; }
+  std::span<const uint32_t> blocks() const { return blocks_; }
+  void add(std::span<const int32_t> ids);  // when it is done
+
+ private:
   std::unique_ptr<BlockPool> own_;
   BlockPool* pool_;
-  size_t kv_heads_, head_dim_, capacity_;
+  size_t capacity_;
   std::vector<int32_t> tokens_;
   std::vector<uint32_t> blocks_;
 };

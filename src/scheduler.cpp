@@ -30,7 +30,21 @@ void Job::finish(End end) {
   changed_.notify_one();
 }
 
-Scheduler::Scheduler(const Model& model, ThreadPool& pool, Limits limits) : model_(model), pool_(pool), limits_(limits), blocks_(model.config(), limits.blocks, limits.share) {
+std::vector<int32_t> guess_next(std::span<const int32_t> text, size_t most) {
+  constexpr size_t kLeast = 2, kEnough = 8;
+  size_t best = kLeast - 1, from = 0;
+  for (size_t end = text.size() - std::min<size_t>(text.size(), 1); end > 0; --end) {  // the same tokens, ending before here
+    size_t n = 0;
+    while (n < kEnough && n < end && text[end - 1 - n] == text[text.size() - 1 - n]) ++n;
+    if (n > best) { best = n; from = end; }  // the newest of the longest
+    if (best == kEnough) break;
+  }
+  if (from == 0) return {};
+  const auto part = text.subspan(from, std::min(most, text.size() - from));
+  return {part.begin(), part.end()};
+}
+
+Scheduler::Scheduler(const Model& model, ThreadPool& pool, Limits limits) : model_(model), pool_(pool), limits_(limits), blocks_(model, limits.blocks, limits.share) {
   if (limits.context < 2 || limits.context > model.config().max_positions) throw std::invalid_argument("the context must be between 2 and " + std::to_string(model.config().max_positions));
   if (limits.together == 0 || limits.together > 1024) throw std::invalid_argument("between 1 and 1024 requests can run together");
   // Then the oldest request can always finish, whatever the others do.
@@ -150,6 +164,18 @@ bool Scheduler::same_ahead(const Running& r) const {
   });
 }
 
+void Scheduler::guess(Running& r) {
+  r.guessed = 0;
+  if (r.pause > 0) { --r.pause; return; }
+  const size_t left = r.job->generation_.max_tokens - r.made - 1, most = std::min({limits_.guesses, r.bold, left});
+  // Guesses are a luxury. Nobody steps back for them.
+  if (most == 0 || blocks_.available() < running_.size() + BlockPool::blocks_for(most)) return;
+  const std::vector<int32_t> next = guess_next(r.text, most);
+  if (next.empty() || !r.cache.reserve(1 + next.size())) return;
+  r.text.insert(r.text.end(), next.begin(), next.end());
+  r.guessed = next.size();
+}
+
 void Scheduler::step() {
   for (size_t i = 0; i < running_.size(); ++i) {
     Running& r = *running_[i];
@@ -165,7 +191,7 @@ void Scheduler::step() {
   constexpr size_t kAlone = 128, kBeside = 32;
   std::vector<Running*> reading, writing;
   for (const auto& r : running_) {
-    if (r->unread() == 1) writing.push_back(r.get());
+    if (r->unread() == 1) { writing.push_back(r.get()); guess(*r); }
     else if (!same_ahead(*r)) reading.push_back(r.get());
   }
   const size_t piece = std::max<size_t>(1, (writing.empty() ? kAlone : kBeside) / std::max<size_t>(1, reading.size()));
@@ -173,20 +199,32 @@ void Scheduler::step() {
   std::vector<Running*> choosing;
   for (const auto& list : {writing, reading})
     for (Running* r : list) {
-      const size_t n = std::min(piece, r->unread());
+      const size_t n = r->guessed ? 1 + r->guessed : std::min(piece, r->unread());
       const bool done = n == r->unread();
-      parts.push_back({std::span(r->text).subspan(r->cache.size(), n), &r->cache, done});
+      parts.push_back({std::span(r->text).subspan(r->cache.size(), n), &r->cache, done ? 1 + r->guessed : 0});
       if (done) choosing.push_back(r);
     }
   if (parts.empty()) return;
   const std::vector<float> logits = model_.forward(parts);
 
   const size_t vocab = model_.config().vocab;
-  std::vector<int32_t> tokens(choosing.size());
-  pool_.run(choosing.size(), [&](size_t from, size_t to) {
-    for (; from < to; ++from) tokens[from] = choosing[from]->sampler.pick({&logits[from * vocab], vocab});
-  });
   const auto& stops = model_.config().stop_ids;
+  const auto is_stop = [&](int32_t t) { return std::find(stops.begin(), stops.end(), t) != stops.end(); };
+  std::vector<std::vector<int32_t>> chosen(choosing.size());
+  std::vector<size_t> rows;
+  for (size_t at = 0; const Running* r : choosing) { rows.push_back(at); at += 1 + r->guessed; }
+  pool_.run(choosing.size(), [&](size_t from, size_t to) {
+    for (; from < to; ++from) {
+      Running& r = *choosing[from];
+      const size_t first = r.text.size() - r.guessed;
+      // The next scores only count if the guess before them is what was chosen.
+      for (size_t i = 0;; ++i) {
+        const int32_t token = r.sampler.pick({&logits[(rows[from] + i) * vocab], vocab});
+        chosen[from].push_back(token);
+        if (i == r.guessed || is_stop(token) || token != r.text[first + i]) break;
+      }
+    }
+  });
   for (size_t i = 0; i < choosing.size(); ++i) {
     Running& r = *choosing[i];
     if (r.made == 0) {
@@ -194,11 +232,23 @@ void Scheduler::step() {
       counts_.prompt_tokens += r.text.size();
       counts_.prompt_tokens_saved += r.saved;
     }
-    if (std::find(stops.begin(), stops.end(), tokens[i]) != stops.end()) { r.end = Job::End::kStop; continue; }
-    r.text.push_back(tokens[i]);
-    r.job->push(tokens[i]);
-    ++counts_.tokens;
-    if (++r.made == r.job->generation_.max_tokens) r.end = Job::End::kLength;
+    const size_t right = chosen[i].size() - 1;
+    if (r.guessed) {
+      counts_.guesses += r.guessed;
+      counts_.guesses_right += right;
+      if (right == r.guessed) r.bold = std::min(2 * r.bold, std::max<size_t>(1, limits_.guesses));
+      else if (right == 0 && (r.bold /= 2) == 0) { r.bold = 1; r.pause = 8; }
+      r.text.resize(r.text.size() - r.guessed);
+      r.cache.truncate(r.text.size() + right);
+      r.guessed = 0;
+    }
+    for (const int32_t token : chosen[i]) {
+      if (is_stop(token)) { r.end = Job::End::kStop; break; }
+      r.text.push_back(token);
+      r.job->push(token);
+      ++counts_.tokens;
+      if (++r.made == r.job->generation_.max_tokens) { r.end = Job::End::kLength; break; }
+    }
   }
 }
 

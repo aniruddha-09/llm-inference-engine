@@ -13,7 +13,7 @@ set(ENGINE_ARCH "native" CACHE STRING "Processor to build for, as in -march. nat
 set(ENGINE_SANITIZE "" CACHE STRING "address,undefined or thread")
 
 add_library(engine STATIC
-  src/api.cpp src/cache.cpp src/http.cpp src/json.cpp src/kernels.cpp src/mapped_file.cpp src/matrix.cpp src/model.cpp
+  src/api.cpp src/cache.cpp src/cpu_model.cpp src/http.cpp src/json.cpp src/kernels.cpp src/mapped_file.cpp src/matrix.cpp src/model.cpp
   src/ops.cpp src/safetensors.cpp src/sampler.cpp src/scheduler.cpp src/text_stream.cpp src/thread_pool.cpp src/tokenizer.cpp src/unicode.cpp)
 find_package(Threads REQUIRED)
 # Without this the compiler keeps loops with a limit in them narrow, in case somebody watches for floating point traps.
