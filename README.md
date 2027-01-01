@@ -10,8 +10,8 @@ The goal is a server that answers many users at once on one small GPU. It is bui
 | 2 | KV cache, so that old tokens are not computed again | Done |
 | 3 | SIMD, threads, 8-bit and 4-bit weights | Done |
 | 4 | Streaming server with an OpenAI-style API | Done |
-| 5 | Continuous batching | Next |
-| 6 | Paged cache memory, shared prompts, eviction | |
+| 5 | Continuous batching | Done |
+| 6 | Paged cache memory, shared prompts, eviction | Next |
 | 7 | CUDA and speculative decoding | |
 | 8 | Load tests against llama.cpp and vLLM | |
 
@@ -89,7 +89,32 @@ for part in client.chat.completions.create(model="qwen3-0.6b", messages=[{"role"
 - **Limits:** it listens on your own computer only, unless you set `--host`. Before you do that, set a key in the variable `ENGINE_API_KEY`. There is no HTTPS, so put a proxy in front of it on the internet. Headers, bodies, connections, waiting requests and the time for a request are all limited.
 - **Safety:** text in a message can never act as a special token, so nobody can end their own message and write one for the system.
 
-For now it answers one request at a time, and the others wait in line. That changes in stage 5.
+### Many people at once
+
+The engine works in steps. In each one, everybody who is being answered gets one token, and new requests read a piece of their prompt beside them. Somebody new joins at the next step and nobody waits for a whole answer of somebody else. Up to 8 requests run together (`--together`), and the rest wait in line.
+
+Measured with `tools/load_test.py` on 4 cores in q8, where every client asks for 64 tokens at the same moment:
+
+| Clients | Tokens per second, all together | First word, median | Time between words, median | Time between words, 99% are below |
+|---|---|---|---|---|
+| 1 | 34.5 | 0.13 s | 27 ms | 35 ms |
+| 2 | 48.3 | 0.29 s | 38 ms | 44 ms |
+| 4 | 72.5 | 0.38 s | 48 ms | 170 ms |
+| 8 | 99.0 | 1.05 s | 65 ms | 139 ms |
+| 8, one after another (`--together 1`) | 35.1 | 7.45 s | 27 ms | 33 ms |
+
+It is faster together because the weights come from memory once for all. Each person gets their words more slowly, but still about 15 tokens a second.
+
+The harder case is a prompt of 1,384 tokens that arrives while others are there:
+
+| | One after another | Together |
+|---|---|---|
+| First word of a short question that comes just after it | 11.96 s | 0.23 s |
+| Longest pause for somebody in the middle of an answer | 37 ms | 376 ms |
+
+**An answer never depends on who else is there.** The scores are the same to the last bit, and the tests check that with 40 requests that come, go and are cancelled in the middle.
+
+What is still missing: each request has room for its longest possible answer set aside, up to 0.47 GB. Memory is only used once it is written to, but eight long conversations can need 3.8 GB. Stage 6 shares it properly.
 
 ## Tests
 
@@ -103,10 +128,10 @@ They need no download. Two tiny models with random weights are in `tests/data`, 
 pip install -r tools/requirements.txt && python3 tools/compare.py --model models/qwen3-0.6b
 ```
 
-To check a running server with OpenAI's own client:
+To check a running server with OpenAI's own client, and to measure it with many clients:
 
 ```bash
-python3 tools/check_server.py
+python3 tools/check_server.py && python3 tools/load_test.py --clients 8
 ```
 
 ## How it works
@@ -118,4 +143,4 @@ python3 tools/check_server.py
 5. `cache.cpp` keeps the keys and values that attention made for every token, so only the new token goes through the layers.
 6. `matrix.cpp` packs weights into blocks of 32 numbers that share one scale. `kernels.cpp` multiplies them with AVX2 or VNNI instructions, or in plain C++ where there are none.
 7. `thread_pool.cpp` splits each matrix over all cores. The result is the same to the last bit, whatever the number of threads.
-8. `http.cpp` has one thread for each connection, and `api.cpp` turns JSON into tokens and back. `scheduler.cpp` owns the one thread that uses the model. Tokens wait in a queue for each request, so a slow client never holds up the model.
+8. `http.cpp` has one thread for each connection, and `api.cpp` turns JSON into tokens and back. `scheduler.cpp` owns the one thread that uses the model, and decides in every step who reads and who writes. Tokens wait in a queue for each request, so a slow client never holds up the model.
