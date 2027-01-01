@@ -4,3 +4,4 @@ __pycache__/
 *.pyc
 .venv/
 compile_commands.json
+gpu-report.txt
